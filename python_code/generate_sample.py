@@ -26,6 +26,7 @@ Examples
 """
 
 import argparse
+import heapq
 import json
 import os
 import random
@@ -62,6 +63,84 @@ def generate_view(n, wall_prob, rng, wall_outside_map):
     if 0 <= tr < size and 0 <= tc < size and (tr, tc) != (n, n):
         view[tr][tc] = "0"
     return view
+
+
+def generate_board(
+    rows,
+    cols=None,
+    wall_prob=0.3,
+    rng=None,
+    seed=None,
+    start_symbol="P",
+    target_symbol="T",
+):
+    """Create a full rows x cols board guaranteed to have a path from start to target.
+
+    Args:
+        rows: Number of rows (also used as cols if cols is None).
+        cols: Number of columns. Defaults to rows (square board).
+        wall_prob: Probability that a cell starts as a wall ("1").
+        rng: Optional random.Random instance.
+        seed: Optional seed used when rng is None.
+        start_symbol: Symbol placed at the random start cell (default "P").
+        target_symbol: Symbol placed at the random target cell (default "T").
+
+    Returns:
+        (board, start, target) where board is a 2D list of strings, and
+        start / target are distinct (row, col) tuples.
+    """
+    if cols is None:
+        cols = rows
+    if rows < 1 or cols < 1 or rows * cols < 2:
+        raise ValueError("Board must have at least 2 cells so start != target.")
+    if not 0.0 <= wall_prob <= 1.0:
+        raise ValueError("wall_prob must be between 0.0 and 1.0.")
+
+    if rng is None:
+        rng = random.Random(seed)
+
+    board = [
+        ["1" if rng.random() < wall_prob else "0" for _ in range(cols)]
+        for _ in range(rows)
+    ]
+
+    start = (rng.randrange(rows), rng.randrange(cols))
+    target = start
+    while target == start:
+        target = (rng.randrange(rows), rng.randrange(cols))
+
+    board[start[0]][start[1]] = "0"
+    board[target[0]][target[1]] = "0"
+
+    # Dijkstra with cost 0 for open cells ("0") and cost 1 for walls ("1")
+    # guarantees connectivity while breaking the fewest walls if blocked.
+    dist = {start: 0}
+    prev = {start: None}
+    pq = [(0, rng.random(), start)]
+
+    while pq:
+        cost, _, (r, c) = heapq.heappop(pq)
+        if (r, c) == target:
+            break
+        if cost > dist[(r, c)]:
+            continue
+        for dr, dc in DIRS:
+            nr, nc = r + dr, c + dc
+            if 0 <= nr < rows and 0 <= nc < cols:
+                new_cost = cost + (1 if board[nr][nc] == "1" else 0)
+                if new_cost < dist.get((nr, nc), float("inf")):
+                    dist[(nr, nc)] = new_cost
+                    prev[(nr, nc)] = (r, c)
+                    heapq.heappush(pq, (new_cost, rng.random(), (nr, nc)))
+
+    cur = target
+    while cur is not None:
+        board[cur[0]][cur[1]] = "0"
+        cur = prev[cur]
+
+    board[start[0]][start[1]] = start_symbol
+    board[target[0]][target[1]] = target_symbol
+    return board, start, target
 
 
 def solve(view, n):

@@ -25,8 +25,9 @@ import importlib
 import json
 import os
 import sys
-from collections import Counter
+from collections import Counter, deque
 from bot import BasicBot
+from generate_sample import generate_board
 from state_const import DIRS, START, Episode, State
 
 
@@ -44,7 +45,7 @@ def run_episode(bot, sample, max_steps=None):
     all_scores = []
     prev_positions = []
     for step in range(max_steps):
-        vr, vc = pos[0], pos[1]
+        vr, vc = pos[0]+n, pos[1]+n
         state = State(
             view=view,
             position=pos,
@@ -92,6 +93,134 @@ def end_position(moves):
     return (r, c)
 
 
+def extract_view(board, pos, view_radius=3):
+    """Build a (2*view_radius+1) square view centered on `pos`.
+
+    Cells outside the board are marked as walls ("1"), the target ("T") is
+    exposed as walkable ("0"), and the center is marked as "P".
+    """
+    rows = len(board)
+    cols = len(board[0])
+    pr, pc = pos
+    view = []
+    for dr in range(-view_radius, view_radius + 1):
+        row = []
+        r = pr + dr
+        for dc in range(-view_radius, view_radius + 1):
+            c = pc + dc
+            if dr == 0 and dc == 0:
+                row.append("P")
+            elif 0 <= r < rows and 0 <= c < cols:
+                row.append("1" if board[r][c] == "1" else "0")
+            else:
+                row.append("1")
+        view.append(row)
+    return view
+
+
+def shortest_board_path(board, start, target):
+    """Return a shortest path (list of direction indices) from start to target."""
+    rows = len(board)
+    cols = len(board[0])
+    prev = {start: None}
+    queue = deque([start])
+
+    while queue:
+        r, c = queue.popleft()
+        if (r, c) == target:
+            break
+        for d, (dr, dc) in enumerate(DIRS):
+            nr, nc = r + dr, c + dc
+            if (
+                0 <= nr < rows
+                and 0 <= nc < cols
+                and board[nr][nc] != "1"
+                and (nr, nc) not in prev
+            ):
+                prev[(nr, nc)] = ((r, c), d)
+                queue.append((nr, nc))
+
+    if target not in prev:
+        raise ValueError(f"Target {target} is not reachable from {start}")
+
+    path = []
+    cur = target
+    while prev[cur] is not None:
+        parent, d = prev[cur]
+        path.append(d)
+        cur = parent
+    path.reverse()
+    return path
+
+
+def generate_boards(count, rows, cols=None, wall_prob=0.3, seed=None):
+    """Generate `count` full boards with their random start, target, and shortest path."""
+    import random
+
+    rng = random.Random(seed)
+    width = max(3, len(str(count)))
+    boards = []
+    for i in range(1, count + 1):
+        board, start, target = generate_board(rows, cols, wall_prob=wall_prob, rng=rng)
+        expected = shortest_board_path(board, start, target)
+        boards.append((f"board_{i:0{width}d}", board, start, target, expected))
+    return boards
+
+
+def run_board_episode(bot, board, start, target, view_radius=3, max_steps=None):
+    """Run `bot` on a full board from `start` until it reaches `target`, hits a wall, or loops."""
+    rows = len(board)
+    cols = len(board[0])
+    if max_steps is None:
+        max_steps = rows * cols * 2
+
+    pos = start
+    path = []
+    reason = "max_steps"
+    all_scores = []
+    prev_positions = []
+    view_center = (view_radius, view_radius)
+
+    for step in range(max_steps):
+        if pos == target:
+            reason = "reached_target"
+            break
+
+        view = extract_view(board, pos, view_radius)
+        state = State(
+            view=view,
+            position=pos,
+            view_position=view_center,
+            target=target,
+            step=step,
+            prev_positions=prev_positions,
+        )
+
+        inputs = bot.build_inputs(state)
+        if len(inputs) != 4:
+            raise ValueError(f"build_inputs() must return 4 items, got {len(inputs)}")
+        scores = bot.predict(inputs)
+        all_scores.append(scores)
+        if len(scores) != 4:
+            raise ValueError(f"predict() must return 4 scores, got {len(scores)}")
+
+        direction = max(range(4), key=lambda i: scores[i])
+        dr, dc = DIRS[direction]
+        nr, nc = pos[0] + dr, pos[1] + dc
+        if not (0 <= nr < rows and 0 <= nc < cols) or board[nr][nc] == "1":
+            reason = "hit_wall"
+            break
+
+        prev_positions.append(pos)
+        pos = (nr, nc)
+        path.append(direction)
+        if pos == target:
+            reason = "reached_target"
+            break
+
+    return Episode(path, pos, reason, all_scores=all_scores)
+
+
 def load_samples(path):
     if os.path.isdir(path):
         files = sorted(glob.glob(os.path.join(path, "*.json")))
@@ -132,6 +261,66 @@ def score_bot(bot, samples, max_steps=None):
         is_end = ep.final_position == end_position(expected)
         total_score += bot.accuracy(expected, ep.path, ep.all_scores, is_end, ep.stop_reason)
     return total_score / len(samples)
+
+
+def score_board_bot(bot, boards, view_radius=3, max_steps=None):
+    total_score = 0
+    for name, board, start, target, expected in boards:
+        ep = run_board_episode(bot, board, start, target, view_radius, max_steps)
+        is_end = ep.final_position == target
+        total_score += bot.accuracy(
+            expected, ep.path, ep.all_scores, is_end, ep.stop_reason
+        )
+    return total_score / len(boards)
+
+
+def evaluate_boards(
+    bot, boards, view_radius=3, max_steps=None, verbose=False, verbose_failed=False
+):
+    total = len(boards)
+    exact = 0
+    end_ok = 0
+    reasons = Counter()
+    avg_score = 0
+    for name, board, start, target, expected in boards:
+        ep = run_board_episode(bot, board, start, target, view_radius, max_steps)
+        is_exact = ep.path == expected
+        is_end = ep.final_position == target
+        exact += is_exact
+        end_ok += is_end
+        reasons[ep.stop_reason] += 1
+        total_score = bot.accuracy(
+            expected, ep.path, ep.all_scores, is_end, ep.stop_reason
+        )
+        avg_score += total_score
+        if verbose:
+            tag = "OK  " if is_end else "FAIL"
+            print(
+                f"{tag} {name}  start={start}  target={target}  "
+                f"expected={expected}  got={ep.path}  stop={ep.stop_reason}"
+            )
+            print(f"Total score:       {total_score}")
+        elif verbose_failed and not is_end:
+            print(
+                f"FAIL {name}  start={start}  target={target}  "
+                f"expected={expected}  got={ep.path}  stop={ep.stop_reason}"
+            )
+            print(f"Total score:       {total_score}")
+
+    print()
+    print(f"Boards:            {total}")
+    print(f"Average score:     {avg_score / total:.2f}")
+    print(
+        f"Exact path match:  {exact}/{total} ({100 * exact / total:.2f}%)"
+    )
+    print(
+        f"Reached target:    {end_ok}/{total} ({100 * end_ok / total:.2f}%)  <- accuracy"
+    )
+    print(
+        "Stopped by:        "
+        + ", ".join(f"{k}={v}" for k, v in sorted(reasons.items()))
+    )
+    return end_ok / total
 
 
 def evaluate(bot, samples, max_steps=None, verbose=False, verbose_failed=False):
@@ -220,10 +409,70 @@ def main():
         default=5,
         help="grid search steps per weight during training (default 5)",
     )
+    ap.add_argument(
+        "--board-size",
+        type=int,
+        nargs="+",
+        default=None,
+        metavar=("ROWS", "COLS"),
+        help="run on generated full boards of size ROWS [COLS] instead of sample JSONs",
+    )
+    ap.add_argument(
+        "--num-boards",
+        type=int,
+        default=50,
+        help="number of full boards to generate when --board-size is used (default 50)",
+    )
+    ap.add_argument(
+        "--wall-prob",
+        type=float,
+        default=0.3,
+        help="wall probability for generated full boards (default 0.3)",
+    )
+    ap.add_argument(
+        "--view-radius",
+        type=int,
+        default=3,
+        help="local view radius n around player on full boards (view is (2n+1)x(2n+1), default 3)",
+    )
+    ap.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="random seed for generated full boards",
+    )
     args = ap.parse_args()
 
-    samples = load_samples(args.samples)
     bot = load_bot(args.bot)
+
+    if args.board_size is not None:
+        if len(args.board_size) == 1:
+            rows = cols = args.board_size[0]
+        elif len(args.board_size) == 2:
+            rows, cols = args.board_size
+        else:
+            ap.error("--board-size accepts 1 (ROWS) or 2 (ROWS COLS) integers")
+
+        boards = generate_boards(
+            args.num_boards,
+            rows,
+            cols,
+            wall_prob=args.wall_prob,
+            seed=args.seed,
+        )
+        if args.train:
+            best_args = bot.training(
+                lambda b: score_board_bot(b, boards, args.view_radius, args.max_steps),
+                steps=args.steps,
+            )
+            print(f"Best ARGS: {best_args}")
+
+        evaluate_boards(
+            bot, boards, args.view_radius, args.max_steps, args.verbose, args.verbose_failed
+        )
+        return
+
+    samples = load_samples(args.samples)
 
     if args.train:
         best_args = bot.training(

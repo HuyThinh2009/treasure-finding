@@ -30,7 +30,7 @@ class Bot(ABC):
 class BasicBot(Bot):
     """Tiny greedy example so the harness runs out of the box. Replace with your own."""
 
-    ARGS = [1, 0.35, 0.1, 0.01, 0.2]
+    ARGS = [1, 0.1, 0.01, 0.01, 0.19]
     # weights for [is_wall, dist, free_count, direction_priority, not in prev positions]
 
     def build_inputs(self, state):
@@ -113,8 +113,8 @@ class BasicBot(Bot):
         return results
 
     def accuracy(self, result, path, all_scores, is_end_the_same_cell, stop_reason="exit_view"):
-        if stop_reason != "exit_view":
-            return -1.0
+        if stop_reason not in ("exit_view", "reached_target"):
+            return -len(result)*20
         right_move = []
         right_move_index = []
         for i in range(len(path)):
@@ -126,7 +126,7 @@ class BasicBot(Bot):
                 right_move_index = [i] + right_move_index
         redundant_move = len(path) - len(right_move)
 
-        total_score = len(result) - 0.2 * redundant_move
+        total_score = len(result) - 0.3 * redundant_move
         for i in range(len(right_move_index)):
             total_diff = 0
             for j in range(4):
@@ -137,11 +137,11 @@ class BasicBot(Bot):
             total_score -= total_diff / 4
         if right_move != result:
             total_score -= len(result)/4
-        if is_end_the_same_cell:
-            total_score += len(result)/5
+        if not is_end_the_same_cell:
+            total_score -= len(result)/3
         return total_score 
 
-    def training(self, evaluate_fn, steps=100, rounds=3):
+    def training(self, evaluate_fn, steps=200, rounds=3):
         best_args = list(self.ARGS)
         best_score = evaluate_fn(self)
         values = [i / steps for i in range(1, steps + 1)]
