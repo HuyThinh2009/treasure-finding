@@ -1,4 +1,5 @@
 from abc import ABC, abstractmethod
+from collections import deque
 from typing import Any, Sequence
 
 from state_const import DIRS, State
@@ -28,88 +29,155 @@ class Bot(ABC):
 
 
 class BasicBot(Bot):
-    """Tiny greedy example so the harness runs out of the box. Replace with your own."""
+    """Greedy bot with BFS-based reachability and wall-safe scoring."""
 
-    ARGS = [1, 0.1, 0.01, 0.01, 0.19]
-    # weights for [is_wall, dist, free_count, direction_priority, not in prev positions]
+    ARGS = [1, 0.7, 0.01, 0.03, 0.38]
+    # weights: [wall_flag, known_map_bfs, bfs_free_view, direction_priority, revisit_penalty]
 
     def build_inputs(self, state):
         size = len(state.view)
-        view_row, view_column = state.view_position
-        inputs = []
-        direction_priority = 0
-        MAX_PRIORITY = 4
-        for direction_row, direction_column in DIRS:
-            row, column = view_row + direction_row, view_column + direction_column
-            is_wall = (
-                0 <= row < size
-                and 0 <= column < size
-                and state.view[row][column] == "1"
-            )
-            next_position = [
-                state.position[0] + direction_row,
-                state.position[1] + direction_column,
-            ]
-            old_dist = self._calculate_dist(state.position, state.target)
-            new_dist = self._calculate_dist(next_position, state.target)
-            free_count = self._count_free_spaces(
-                state.view, direction_row, direction_column
-            )
-            direction_priority += 1
-            is_in_prev_positions = 0
-            for i in range(len(state.prev_positions)):
-                if tuple(next_position) == state.prev_positions[i]:
-                    is_in_prev_positions += 1
+        vr, vc = state.view_position
+        old_dist = self._calculate_dist(state.position, state.target)
 
-            inputs.append(
-                [
-                    int(is_wall),
-                    (old_dist - new_dist) / old_dist if old_dist > new_dist else 0,
-                    free_count,
-                    (MAX_PRIORITY - direction_priority) / MAX_PRIORITY,
-                    (4 - is_in_prev_positions) / 4,
-                ]
-            )
+        # BFS on accumulated known_map → best direction index (-1 if unknown)
+        best_known_dir = self._known_map_bfs_dir(state)
+
+        # BFS reachability in local view (shared across 4 directions)
+        reachable = self._bfs_reachable(state.view, vr, vc)
+
+        inputs = []
+        for d_idx, (dr, dc) in enumerate(DIRS):
+            nr, nc = vr + dr, vc + dc
+            is_wall = not (0 <= nr < size and 0 <= nc < size) or state.view[nr][nc] == "1"
+            next_pos = (state.position[0] + dr, state.position[1] + dc)
+
+            # known_map BFS score: 1 if this direction is on the BFS path, else dist_gain fallback
+            if best_known_dir == d_idx:
+                known_score = 1.0
+            elif best_known_dir >= 0:
+                known_score = 0.0
+            else:
+                # No known_map path yet — fall back to Manhattan distance gain
+                new_dist = self._calculate_dist(next_pos, state.target)
+                known_score = (old_dist - new_dist) / max(1, old_dist)
+
+            # BFS-reachable fraction in the forward half of the local view
+            bfs_free = self._bfs_half_free(reachable, size, vr, vc, dr, dc)
+
+            # Slight static direction preference (up > right > down > left)
+            dir_prio = (4 - (d_idx + 1)) / 4
+
+            # Revisit penalty: exponential decay — escapes loops in ~2-3 steps
+            revisit_count = sum(1 for p in state.prev_positions if p == next_pos)
+            revisit_score = 0.5 ** revisit_count
+
+            inputs.append([int(is_wall), known_score, bfs_free, dir_prio, revisit_score])
         return inputs
 
+    # ------------------------------------------------------------------
     def _calculate_dist(self, position, target):
         return abs(position[0] - target[0]) + abs(position[1] - target[1])
 
-    def _count_free_spaces(self, view, direction_row, direction_column):
-        player_position = self._player_position_in_view(view)
-        free_count = 0
-        total_space = 0
-        for x, row in enumerate(view):
-            for y, cell in enumerate(row):
-                if (
-                    (direction_row < 0 and x >= player_position[0])
-                    or (direction_row > 0 and x <= player_position[0])
-                    or (direction_column < 0 and y >= player_position[1])
-                    or (direction_column > 0 and y <= player_position[1])
-                ):
+    def _known_map_bfs_dir(self, state):
+        """BFS on known_map toward target, or best unexplored frontier (f = g + h)."""
+        pos = state.position
+        target = state.target
+        known = state.known_map
+        if not known:
+            return -1
+
+        prev = {pos: None}
+        steps = {pos: 0}
+        queue = deque([pos])
+        best_goal = None
+        best_key = None
+
+        while queue:
+            cur = queue.popleft()
+            if cur == target:
+                best_goal = cur
+                break
+
+            has_unknown = False
+            for dr, dc in DIRS:
+                nb = (cur[0] + dr, cur[1] + dc)
+                cell = known.get(nb)
+                if cell is None or cell == "?":
+                    has_unknown = True
                     continue
-                total_space += 1
-                if cell == "0":
-                    free_count += 1
-        return free_count / total_space
+                if cell == "1" or nb in prev:
+                    continue
+                prev[nb] = cur
+                steps[nb] = steps[cur] + 1
+                queue.append(nb)
 
-    def _player_position_in_view(self, view):
-        for x, row in enumerate(view):
-            for y, cell in enumerate(row):
-                if cell == "P":
-                    return [x, y]
+            if has_unknown and cur != pos:
+                h = self._calculate_dist(cur, target)
+                key = (steps[cur] + h, h)
+                if best_key is None or key < best_key:
+                    best_key = key
+                    best_goal = cur
 
-        raise ValueError("Cannot find player in view.")
+        if best_goal is None or best_goal not in prev:
+            return -1
+
+        cur = best_goal
+        while prev[cur] != pos:
+            if prev[cur] is None:
+                return -1
+            cur = prev[cur]
+
+        step_dr, step_dc = cur[0] - pos[0], cur[1] - pos[1]
+        for d_idx, (dr, dc) in enumerate(DIRS):
+            if dr == step_dr and dc == step_dc:
+                return d_idx
+        return -1
+
+    def _bfs_reachable(self, view, start_r, start_c):
+        """Return set of (r, c) reachable from (start_r, start_c) in view (not through walls)."""
+        size = len(view)
+        visited = {(start_r, start_c)}
+        queue = [(start_r, start_c)]
+        for r, c in queue:
+            for dr, dc in DIRS:
+                nr, nc = r + dr, c + dc
+                if (
+                    0 <= nr < size and 0 <= nc < size
+                    and (nr, nc) not in visited
+                    and view[nr][nc] != "1"
+                ):
+                    visited.add((nr, nc))
+                    queue.append((nr, nc))
+        return visited
+
+    def _bfs_half_free(self, reachable, size, vr, vc, dr, dc):
+        """Fraction of cells in the forward half of the local view that are BFS-reachable."""
+        total = 0
+        count = 0
+        for r in range(size):
+            for c in range(size):
+                if dr < 0 and r >= vr: continue
+                if dr > 0 and r <= vr: continue
+                if dc < 0 and c >= vc: continue
+                if dc > 0 and c <= vc: continue
+                total += 1
+                if (r, c) in reachable:
+                    count += 1
+        return count / max(1, total)
 
     def _values(self, input):
         return [arg * input[index] for index, arg in enumerate(self.ARGS)]
 
     def predict(self, inputs):
         results = []
-        for input in inputs:
-            values = self._values(input)
-            result = (1 - values[0]) * (values[1] + values[2] + values[3] + values[4])
-            results.append(result)
+        for inp in inputs:
+            if inp[0] >= 1:          # wall — never pick this
+                results.append(0.0)
+                continue
+            values = self._values(inp)
+            # values[0] is wall weight (unused here since walls already filtered)
+            score = values[1] + values[2] + values[3] + values[4]
+            results.append(max(1e-9, score))
         return results
 
     def accuracy(self, result, path, all_scores, is_end_the_same_cell, stop_reason="exit_view"):
@@ -134,11 +202,11 @@ class BasicBot(Bot):
                     total_diff += abs(1 - all_scores[right_move_index[i]][j])
                 else:
                     total_diff += all_scores[right_move_index[i]][j]
-            total_score -= total_diff / 4
+            total_score -= total_diff/4
         if right_move != result:
-            total_score -= len(result)/4
+            total_score -= len(result)/4 
         if not is_end_the_same_cell:
-            total_score -= len(result)/3
+            total_score -= len(result)
         return total_score 
 
     def training(self, evaluate_fn, steps=200, rounds=3):

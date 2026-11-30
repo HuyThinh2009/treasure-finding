@@ -1,5 +1,5 @@
 from dataclasses import dataclass, field
-from typing import List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 DIRS = [(-1, 0), (0, 1), (1, 0), (0, -1)]  # 0 up, 1 right, 2 down, 3 left
 START = (0, 0)  # the player always starts at absolute (0, 0)
@@ -10,14 +10,17 @@ START = (0, 0)  # the player always starts at absolute (0, 0)
 # --------------------------------------------------------------------------- #
 @dataclass
 class State:
-    view: List[List[str]]  # raw view from the sample: "P" player, "1" wall, "0" free
-    position: Tuple[int, int]  # current absolute (row, column); starts at (0, 0)
+    view: List[List[str]]  # local view centered on player: "P" player, "1" wall, "0" free, "?" unknown
+    position: Tuple[int, int]  # current relative (row, column) from start; starts at (0, 0)
     view_position: Tuple[
         int, int
-    ]  # current (row, column) inside `view` (starts at the center)
-    target: Tuple[int, int]  # absolute (row, column) of the target
+    ]  # current (row, column) inside `view` (always the center)
+    target: Tuple[int, int]  # relative (row, column) of the target from start
     step: int  # number of moves made so far
-    prev_positions: List[List[int]] = field(default_factory=list)
+    prev_positions: List[Tuple[int, int]] = field(default_factory=list)
+    known_map: Dict[Tuple[int, int], str] = field(default_factory=dict)
+    # known_map: relative position -> "0" (free), "1" (wall), "?" (unknown)
+    # Grows every step as the local view is merged in.
 
 
 # --------------------------------------------------------------------------- #

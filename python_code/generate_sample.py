@@ -143,6 +143,80 @@ def generate_board(
     return board, start, target
 
 
+def shortest_board_path(board, start, target):
+    """Return a shortest path (list of direction indices) from start to target."""
+    rows = len(board)
+    cols = len(board[0])
+    prev = {start: None}
+    queue = deque([start])
+
+    while queue:
+        r, c = queue.popleft()
+        if (r, c) == target:
+            break
+        for d, (dr, dc) in enumerate(DIRS):
+            nr, nc = r + dr, c + dc
+            if (
+                0 <= nr < rows
+                and 0 <= nc < cols
+                and board[nr][nc] != "1"
+                and (nr, nc) not in prev
+            ):
+                prev[(nr, nc)] = ((r, c), d)
+                queue.append((nr, nc))
+
+    if target not in prev:
+        raise ValueError(f"Target {target} is not reachable from {start}")
+
+    path = []
+    cur = target
+    while prev[cur] is not None:
+        parent, d = prev[cur]
+        path.append(d)
+        cur = parent
+    path.reverse()
+    return path
+
+
+def make_board_sample(rows, cols=None, wall_prob=0.3, rng=None, seed=None):
+    """Generate a full board sample dict with start, target, and shortest result path."""
+    board, start, target = generate_board(
+        rows, cols, wall_prob=wall_prob, rng=rng, seed=seed
+    )
+    result = shortest_board_path(board, start, target)
+    return {
+        "board": board,
+        "start": {"row": start[0], "column": start[1]},
+        "target": {"row": target[0], "column": target[1]},
+        "result": result,
+    }
+
+
+def format_board_sample(s):
+    """Pretty JSON with one board row per line."""
+    rows = ",\n".join(f"    {json.dumps(r)}" for r in s["board"])
+    parts = [
+        f'  "board": [\n{rows}\n  ]',
+        f'  "start": {json.dumps(s["start"])}',
+        f'  "target": {json.dumps(s["target"])}',
+        f'  "result": {json.dumps(s["result"])}',
+    ]
+    return "{\n" + ",\n".join(parts) + "\n}"
+
+
+def save_board_samples(samples, output_dir, prefix="board"):
+    """Write full-board sample dicts to <prefix>_001.json ... inside output_dir."""
+    os.makedirs(output_dir, exist_ok=True)
+    width = max(3, len(str(len(samples))))
+    paths = []
+    for i, sample in enumerate(samples, start=1):
+        fp = os.path.join(output_dir, f"{prefix}_{i:0{width}d}.json")
+        with open(fp, "w", encoding="utf-8") as f:
+            f.write(format_board_sample(sample) + "\n")
+        paths.append(fp)
+    return paths
+
+
 def solve(view, n):
     """BFS from P; stop at the first cell on the edge of the view.
 
@@ -282,6 +356,14 @@ def main():
         action="store_true",
         help="mark cells with negative row/column (outside the map) as walls",
     )
+    ap.add_argument(
+        "--board-size",
+        type=int,
+        nargs="+",
+        default=None,
+        metavar=("ROWS", "COLS"),
+        help="generate full boards of size ROWS [COLS] instead of local views",
+    )
     ap.add_argument("--seed", type=int, default=None, help="random seed")
     args = ap.parse_args()
 
@@ -292,6 +374,25 @@ def main():
 
     os.makedirs(args.output_dir, exist_ok=True)
     rng = random.Random(args.seed)
+
+    if args.board_size is not None:
+        if len(args.board_size) == 1:
+            rows = cols = args.board_size[0]
+        elif len(args.board_size) == 2:
+            rows, cols = args.board_size
+        else:
+            ap.error("--board-size accepts 1 (ROWS) or 2 (ROWS COLS) integers")
+        samples = [
+            make_board_sample(rows, cols, wall_prob=args.wall_prob, rng=rng)
+            for _ in range(args.files)
+        ]
+        prefix = "board" if args.prefix == "sample" else args.prefix
+        save_board_samples(samples, args.output_dir, prefix=prefix)
+        print(
+            f"Generated {args.files} board file(s) in {os.path.abspath(args.output_dir)}"
+        )
+        return
+
     width = max(3, len(str(args.files)))
 
     for i in range(1, args.files + 1):
