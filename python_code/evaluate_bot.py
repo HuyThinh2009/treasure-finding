@@ -26,7 +26,7 @@ import json
 import os
 import random
 import sys
-from collections import Counter
+from collections import Counter, deque
 from bot import BasicBot
 from generate_sample import (
     make_board_sample,
@@ -233,16 +233,103 @@ def run_board_episode(bot, board, start, target, view_radius=2, max_steps=None):
     return Episode(path, board_pos, reason, all_scores=all_scores)
 
 
-def load_samples(path):
+def load_csv_map(fp, rng):
+    """Load a CSV grid map (e.g. converted_map_data-v2.csv) into a board sample dict."""
+    with open(fp, encoding="utf-8") as f:
+        lines = [line.strip() for line in f if line.strip()]
+
+    valid_cells = {"0", "1", "P", "T"}
+    grid_start = None
+    for idx, line in enumerate(lines):
+        tokens = [t.strip() for t in line.split(",") if t.strip() != ""]
+        if len(tokens) >= 3 and all(t in valid_cells for t in tokens):
+            grid_start = idx
+            break
+    if grid_start is None:
+        raise ValueError(f"No grid rows found in CSV map {fp}")
+
+    header_coords = []
+    for line in lines[:grid_start]:
+        parts = [p.strip() for p in line.split(",") if p.strip() != ""]
+        if len(parts) == 2 and all(p.lstrip("-").isdigit() for p in parts):
+            header_coords.append((int(parts[0]), int(parts[1])))
+
+    raw_rows = []
+    for line in lines[grid_start:]:
+        row = [t.strip() for t in line.split(",") if t.strip() in valid_cells]
+        if row:
+            raw_rows.append(row)
+
+    rows = len(raw_rows)
+    cols = max(len(r) for r in raw_rows)
+    board = [r + ["1"] * (cols - len(r)) for r in raw_rows]
+
+    start = None
+    target = None
+    for r, row in enumerate(board):
+        for c, cell in enumerate(row):
+            if cell == "P":
+                start = (r, c)
+            elif cell == "T":
+                target = (r, c)
+
+    if start is None and len(header_coords) >= 2:
+        cand = header_coords[-1]
+        if 0 <= cand[0] < rows and 0 <= cand[1] < cols and board[cand[0]][cand[1]] != "1":
+            start = cand
+
+    if start is None:
+        free = [(r, c) for r in range(rows) for c in range(cols) if board[r][c] == "0"]
+        if len(free) < 2:
+            raise ValueError(f"Not enough free cells in {fp}")
+        start = rng.choice(free)
+
+    if target is None:
+        visited = {start}
+        queue = deque([start])
+        while queue:
+            r, c = queue.popleft()
+            for dr, dc in DIRS:
+                nr, nc = r + dr, c + dc
+                if (
+                    0 <= nr < rows
+                    and 0 <= nc < cols
+                    and board[nr][nc] != "1"
+                    and (nr, nc) not in visited
+                ):
+                    visited.add((nr, nc))
+                    queue.append((nr, nc))
+        visited.discard(start)
+        if not visited:
+            raise ValueError(f"No reachable target from {start} in {fp}")
+        target = rng.choice(sorted(visited))
+
+    result = shortest_board_path(board, start, target)
+    return {
+        "board": board,
+        "start": {"row": start[0], "column": start[1]},
+        "target": {"row": target[0], "column": target[1]},
+        "result": result,
+    }
+
+
+def load_samples(path, seed=None):
     if os.path.isdir(path):
-        files = sorted(glob.glob(os.path.join(path, "*.json")))
+        files = sorted(
+            glob.glob(os.path.join(path, "*.json"))
+            + glob.glob(os.path.join(path, "*.csv"))
+        )
     else:
         files = [path]
     if not files:
-        raise SystemExit(f"No .json files found in {path}")
+        raise SystemExit(f"No .json or .csv files found in {path}")
 
+    rng = random.Random(seed)
     samples = []
     for fp in files:
+        if fp.lower().endswith(".csv"):
+            samples.append((os.path.basename(fp), load_csv_map(fp, rng)))
+            continue
         with open(fp, encoding="utf-8") as f:
             data = json.load(f)
         items = data if isinstance(data, list) else [data]
@@ -514,7 +601,7 @@ def main():
         )
         return
 
-    samples = load_samples(args.samples)
+    samples = load_samples(args.samples, seed=args.seed)
     if "board" in samples[0][1]:
         boards = boards_from_samples(samples)
         if args.train:
