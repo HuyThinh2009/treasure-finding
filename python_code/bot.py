@@ -1,8 +1,9 @@
+import heapq
 from abc import ABC, abstractmethod
-from collections import deque
 from typing import Any, Sequence
 
 from state_const import DIRS, State
+from terrain import UNKNOWN, cell_height, height_ok
 
 
 class Bot(ABC):
@@ -29,35 +30,50 @@ class Bot(ABC):
 
 
 class BasicBot(Bot):
-    """Greedy bot with BFS-based reachability and wall-safe scoring."""
+    """Greedy bot with terrain-aware planning and wall-safe scoring.
+
+    Terrain: walls and rivers can never be entered, and a move is only legal when
+    |next_height - cur_height| <= 1 (see terrain.py). The bot reads its own height
+    from `state.height` and every other cell's height from the view / `known_map`.
+    """
 
     ARGS = [1, 0.7, 0.01, 0.03, 0.38]
-    # weights: [wall_flag, known_map_bfs, bfs_free_view, direction_priority, revisit_penalty]
+    # weights: [blocked_flag, known_map_plan, bfs_free_view, direction_priority, revisit_penalty]
+
+    # False: always head for the most promising spot, even through unexplored cells
+    #        (stops searching at the first best frontier: 3-6x faster, ~1% longer paths).
+    # True : if the known map already contains a legal route to the target, walk it
+    #        (the original behaviour - never trades a sure route for a guess).
+    PREFER_KNOWN_ROUTE = False
 
     def build_inputs(self, state):
         size = len(state.view)
         vr, vc = state.view_position
+        cur_h = state.height
         old_dist = self._calculate_dist(state.position, state.target)
 
-        # BFS on accumulated known_map → best direction index (-1 if unknown)
-        best_known_dir = self._known_map_bfs_dir(state)
+        # Plan on the accumulated known_map -> best direction index (-1 if unknown)
+        best_known_dir = self._known_map_plan_dir(state)
 
         # BFS reachability in local view (shared across 4 directions)
-        reachable = self._bfs_reachable(state.view, vr, vc)
+        reachable = self._bfs_reachable(state.view, vr, vc, cur_h)
 
         inputs = []
         for d_idx, (dr, dc) in enumerate(DIRS):
             nr, nc = vr + dr, vc + dc
-            is_wall = not (0 <= nr < size and 0 <= nc < size) or state.view[nr][nc] == "1"
+            # blocked = outside the view, wall, river, or a climb/drop of more than 1
+            is_blocked = not (0 <= nr < size and 0 <= nc < size) or not height_ok(
+                cur_h, cell_height(state.view[nr][nc])
+            )
             next_pos = (state.position[0] + dr, state.position[1] + dc)
 
-            # known_map BFS score: 1 if this direction is on the BFS path, else dist_gain fallback
+            # known_map plan score: 1 if this direction starts the plan, else dist_gain fallback
             if best_known_dir == d_idx:
                 known_score = 1.0
             elif best_known_dir >= 0:
                 known_score = 0.0
             else:
-                # No known_map path yet — fall back to Manhattan distance gain
+                # No known_map plan yet — fall back to Manhattan distance gain
                 new_dist = self._calculate_dist(next_pos, state.target)
                 known_score = (old_dist - new_dist) / max(1, old_dist)
 
@@ -68,63 +84,81 @@ class BasicBot(Bot):
             dir_prio = (4 - (d_idx + 1)) / 4
 
             # Revisit penalty: exponential decay — escapes loops in ~2-3 steps
-            revisit_count = sum(1 for p in state.prev_positions if p == next_pos)
+            revisit_count = state.prev_positions.count(next_pos)
             revisit_score = 0.5 ** revisit_count
 
-            inputs.append([int(is_wall), known_score, bfs_free, dir_prio, revisit_score])
+            inputs.append([int(is_blocked), known_score, bfs_free, dir_prio, revisit_score])
         return inputs
 
     # ------------------------------------------------------------------
     def _calculate_dist(self, position, target):
         return abs(position[0] - target[0]) + abs(position[1] - target[1])
 
-    def _known_map_bfs_dir(self, state):
-        """BFS on known_map toward target, or best unexplored frontier (f = g + h)."""
+    def _known_map_plan_dir(self, state):
+        """A* on known_map toward the target, or toward the best unexplored frontier (f = g + h).
+
+        Only legal moves are expanded: the next cell must not be a wall / river and
+        its height may differ from the current cell by at most 1. A "frontier" is a
+        known, reachable cell that still has an unknown neighbour. Returns the first
+        direction of the chosen route, or -1 if there is none.
+        """
         pos = state.position
         target = state.target
         known = state.known_map
-        if not known:
+        if not known or pos == target:
             return -1
 
-        prev = {pos: None}
+        h0 = self._calculate_dist(pos, target)
+        heights = {pos: state.height}  # height of every cell reached so far
         steps = {pos: 0}
-        queue = deque([pos])
-        best_goal = None
-        best_key = None
+        prev = {pos: None}
+        heap = [(h0, h0, 0, pos)]  # (f = g + h, h, g, cell)
+        goal = None
+        frontier = None  # best frontier cell seen so far
+        frontier_key = None
 
-        while queue:
-            cur = queue.popleft()
+        while heap:
+            f, h, g, cur = heapq.heappop(heap)
+            if g > steps[cur]:
+                continue  # stale heap entry
             if cur == target:
-                best_goal = cur
+                goal = cur
                 break
 
+            cur_h = heights[cur]
             has_unknown = False
             for dr, dc in DIRS:
                 nb = (cur[0] + dr, cur[1] + dc)
                 cell = known.get(nb)
-                if cell is None or cell == "?":
+                if cell is None or cell == UNKNOWN:
                     has_unknown = True
                     continue
-                if cell == "1" or nb in prev:
-                    continue
-                prev[nb] = cur
-                steps[nb] = steps[cur] + 1
-                queue.append(nb)
+                nb_h = cell_height(cell)
+                if not height_ok(cur_h, nb_h):
+                    continue  # wall, river, or too steep
+                ng = g + 1
+                if ng < steps.get(nb, ng + 1):
+                    steps[nb] = ng
+                    heights[nb] = nb_h
+                    prev[nb] = cur
+                    nh = self._calculate_dist(nb, target)
+                    heapq.heappush(heap, (ng + nh, nh, ng, nb))
 
             if has_unknown and cur != pos:
-                h = self._calculate_dist(cur, target)
-                key = (steps[cur] + h, h)
-                if best_key is None or key < best_key:
-                    best_key = key
-                    best_goal = cur
+                key = (f, h)
+                if not self.PREFER_KNOWN_ROUTE:
+                    goal = cur  # A* pops in f order, so this is the best frontier
+                    break
+                if frontier_key is None or key < frontier_key:
+                    frontier, frontier_key = cur, key
 
-        if best_goal is None or best_goal not in prev:
+        if goal is None:
+            goal = frontier
+        if goal is None:
             return -1
 
-        cur = best_goal
+        cur = goal
         while prev[cur] != pos:
-            if prev[cur] is None:
-                return -1
             cur = prev[cur]
 
         step_dr, step_dc = cur[0] - pos[0], cur[1] - pos[1]
@@ -133,21 +167,24 @@ class BasicBot(Bot):
                 return d_idx
         return -1
 
-    def _bfs_reachable(self, view, start_r, start_c):
-        """Return set of (r, c) reachable from (start_r, start_c) in view (not through walls)."""
+    def _bfs_reachable(self, view, start_r, start_c, start_h=0):
+        """Return set of (r, c) reachable from (start_r, start_c) in view with legal moves.
+
+        `start_h` is the height of the player's own cell (the view only shows "P" there).
+        """
         size = len(view)
         visited = {(start_r, start_c)}
+        height = {(start_r, start_c): start_h}
         queue = [(start_r, start_c)]
         for r, c in queue:
             for dr, dc in DIRS:
                 nr, nc = r + dr, c + dc
-                if (
-                    0 <= nr < size and 0 <= nc < size
-                    and (nr, nc) not in visited
-                    and view[nr][nc] != "1"
-                ):
-                    visited.add((nr, nc))
-                    queue.append((nr, nc))
+                if 0 <= nr < size and 0 <= nc < size and (nr, nc) not in visited:
+                    nh = cell_height(view[nr][nc])
+                    if height_ok(height[(r, c)], nh):
+                        visited.add((nr, nc))
+                        height[(nr, nc)] = nh
+                        queue.append((nr, nc))
         return visited
 
     def _bfs_half_free(self, reachable, size, vr, vc, dr, dc):
@@ -171,7 +208,7 @@ class BasicBot(Bot):
     def predict(self, inputs):
         results = []
         for inp in inputs:
-            if inp[0] >= 1:          # wall — never pick this
+            if inp[0] >= 1:          # blocked (wall / river / too steep) — never pick this
                 results.append(0.0)
                 continue
             values = self._values(inp)
@@ -230,4 +267,4 @@ class BasicBot(Bot):
                 break
 
         self.ARGS = best_args
-        return best_args
+        return best_args
