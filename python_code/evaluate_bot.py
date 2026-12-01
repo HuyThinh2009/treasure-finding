@@ -12,6 +12,11 @@ For every sample the harness:
 
 Directions (index in every list): 0 = up, 1 = right, 2 = down, 3 = left.
 
+Terrain (see terrain.py): the bot can never enter a wall ("1") or a river ("R"), and it
+can only step between neighbouring cells whose heights differ by at most 1
+(|next_height - cur_height| <= 1; free ground is height 0, a mountain "M<h>" is height h).
+An illegal move ends the episode with stop reason hit_wall / hit_river / too_steep.
+
 Usage
   python evaluate_bot.py                                  # built-in BasicBot on ./samples
   python evaluate_bot.py -s samples -b my_model:MyBot     # your bot, class MyBot in my_model.py
@@ -26,14 +31,26 @@ import json
 import os
 import random
 import sys
+import time
 from collections import Counter, deque
 from bot import BasicBot
 from generate_sample import (
+    MOUNTAIN_STYLES,
     make_board_sample,
     save_board_samples,
     shortest_board_path,
 )
 from state_const import DIRS, START, Episode, State
+from terrain import (
+    FREE,
+    PLAYER,
+    TARGET,
+    WALL,
+    blocked_reason,
+    cell_height,
+    height_ok,
+    is_valid_cell,
+)
 
 
 def run_episode(bot, sample, max_steps=None):
@@ -45,6 +62,7 @@ def run_episode(bot, sample, max_steps=None):
         max_steps = size * size  # a shortest path can never be longer than this
 
     pos = START
+    height = 0  # the start cell is always free ground
     path = []
     reason = "max_steps"
     all_scores = []
@@ -58,6 +76,7 @@ def run_episode(bot, sample, max_steps=None):
             target=target,
             step=step,
             prev_positions=prev_positions,
+            height=height,
         )
 
         inputs = bot.build_inputs(state)
@@ -80,9 +99,11 @@ def run_episode(bot, sample, max_steps=None):
                 "exit_view"  # the move that leaves the view is not part of the path
             )
             break
-        if view[nr][nc] == "1":
-            reason = "hit_wall"  # blocked by a wall, the bot can't continue
+        blocked = blocked_reason(height, view[nr][nc])
+        if blocked:
+            reason = blocked  # hit_wall / hit_river / too_steep: the bot can't continue
             break
+        height = cell_height(view[nr][nc])
         prev_positions.append(pos)
         pos = (pos[0] + dr, pos[1] + dc)
         path.append(direction)
@@ -102,7 +123,8 @@ def extract_view(board, pos, view_radius=3):
     """Build a (2*view_radius+1) square view centered on `pos`.
 
     Cells outside the board are marked as walls ("1"), the target ("T") is
-    exposed as walkable ("0"), and the center is marked as "P".
+    exposed as walkable ("0"), and the center is marked as "P". Rivers ("R") and
+    mountains ("M<h>") are passed through unchanged so the bot can see them.
     """
     rows = len(board)
     cols = len(board[0])
@@ -116,7 +138,8 @@ def extract_view(board, pos, view_radius=3):
             if dr == 0 and dc == 0:
                 row.append("P")
             elif 0 <= r < rows and 0 <= c < cols:
-                row.append("1" if board[r][c] == "1" else "0")
+                cell = board[r][c]
+                row.append(FREE if cell in (PLAYER, TARGET) else cell)
             else:
                 row.append("1")
         view.append(row)
@@ -124,12 +147,22 @@ def extract_view(board, pos, view_radius=3):
 
 
 def generate_boards(
-    count, rows, cols=None, wall_prob=0.3, seed=None, save_dir=None, prefix="board"
+    count,
+    rows,
+    cols=None,
+    wall_prob=0.3,
+    seed=None,
+    save_dir=None,
+    prefix="board",
+    **terrain,
 ):
-    """Generate `count` full boards, optionally save them as JSON files, and return episodes."""
+    """Generate `count` full boards, optionally save them as JSON files, and return episodes.
+
+    `terrain` takes max_height, mountain_prob, mountain_style and rivers (see generate_sample.py).
+    """
     rng = random.Random(seed)
     board_samples = [
-        make_board_sample(rows, cols, wall_prob=wall_prob, rng=rng)
+        make_board_sample(rows, cols, wall_prob=wall_prob, rng=rng, **terrain)
         for _ in range(count)
     ]
     if save_dir:
@@ -164,11 +197,17 @@ def boards_from_samples(samples):
 
 
 def run_board_episode(bot, board, start, target, view_radius=2, max_steps=None):
-    """Run `bot` on a full board using only a local (2*view_radius+1) square view."""
+    """Run `bot` on a full board using only a local (2*view_radius+1) square view.
+
+    Every move is checked against the terrain rules: walls and rivers can't be
+    entered and neighbouring cells may differ in height by at most 1. A bot that
+    tries an illegal move stops with hit_wall / hit_river / too_steep.
+    """
     rows = len(board)
     cols = len(board[0])
     if max_steps is None:
-        max_steps = (rows + cols) * 4   # generous but bounded; avoids millions of steps
+        # generous but bounded: rivers / mountains can force a long detour while exploring
+        max_steps = max((rows + cols) * 4, rows * cols // 2)
 
     board_pos = start
     rel_target = (target[0] - start[0], target[1] - start[1])
@@ -177,7 +216,7 @@ def run_board_episode(bot, board, start, target, view_radius=2, max_steps=None):
     all_scores = []
     prev_positions = []
     view_center = (view_radius, view_radius)
-    known_map = {}   # rel_pos -> "0" | "1" | "?"
+    known_map = {}   # rel_pos -> terrain token ("0", "1", "R", "M<h>")
 
     for step in range(max_steps):
         if board_pos == target:
@@ -186,6 +225,7 @@ def run_board_episode(bot, board, start, target, view_radius=2, max_steps=None):
 
         view = extract_view(board, board_pos, view_radius)
         rel_pos = (board_pos[0] - start[0], board_pos[1] - start[1])
+        height = cell_height(board[board_pos[0]][board_pos[1]])  # "P" / "T" are ground
 
         # Merge local view into known_map (relative coords from start)
         for vr in range(len(view)):
@@ -195,8 +235,12 @@ def run_board_episode(bot, board, start, target, view_radius=2, max_steps=None):
                     rel_pos[0] + (vr - view_radius),
                     rel_pos[1] + (vc - view_radius),
                 )
-                # Normalize "P" (player) and "T" (target marker) to free "0"
-                known_map[map_key] = "0" if cell in ("P", "T") else cell
+                if cell == PLAYER:
+                    # The view hides the terrain under the player. It was recorded when the
+                    # bot saw this cell from a neighbour; only the start cell is new (ground).
+                    known_map.setdefault(map_key, FREE)
+                else:
+                    known_map[map_key] = cell
 
         state = State(
             view=view,
@@ -206,6 +250,7 @@ def run_board_episode(bot, board, start, target, view_radius=2, max_steps=None):
             step=step,
             prev_positions=prev_positions,
             known_map=known_map,
+            height=height,
         )
 
         inputs = bot.build_inputs(state)
@@ -219,8 +264,12 @@ def run_board_episode(bot, board, start, target, view_radius=2, max_steps=None):
         direction = max(range(4), key=lambda i: scores[i])
         dr, dc = DIRS[direction]
         nr, nc = board_pos[0] + dr, board_pos[1] + dc
-        if not (0 <= nr < rows and 0 <= nc < cols) or board[nr][nc] == "1":
-            reason = "hit_wall"
+        if not (0 <= nr < rows and 0 <= nc < cols):
+            reason = "hit_wall"  # the edge of the board
+            break
+        blocked = blocked_reason(height, board[nr][nc])
+        if blocked:
+            reason = blocked  # hit_wall / hit_river / too_steep
             break
 
         prev_positions.append(rel_pos)
@@ -238,11 +287,13 @@ def load_csv_map(fp, rng):
     with open(fp, encoding="utf-8") as f:
         lines = [line.strip() for line in f if line.strip()]
 
-    valid_cells = {"0", "1", "P", "T"}
+    def is_cell(token):
+        return token in ("P", "T") or (is_valid_cell(token) and token != "?")
+
     grid_start = None
     for idx, line in enumerate(lines):
         tokens = [t.strip() for t in line.split(",") if t.strip() != ""]
-        if len(tokens) >= 3 and all(t in valid_cells for t in tokens):
+        if len(tokens) >= 3 and all(is_cell(t) for t in tokens):
             grid_start = idx
             break
     if grid_start is None:
@@ -256,13 +307,13 @@ def load_csv_map(fp, rng):
 
     raw_rows = []
     for line in lines[grid_start:]:
-        row = [t.strip() for t in line.split(",") if t.strip() in valid_cells]
+        row = [t.strip() for t in line.split(",") if is_cell(t.strip())]
         if row:
             raw_rows.append(row)
 
     rows = len(raw_rows)
     cols = max(len(r) for r in raw_rows)
-    board = [r + ["1"] * (cols - len(r)) for r in raw_rows]
+    board = [r + [WALL] * (cols - len(r)) for r in raw_rows]
 
     start = None
     target = None
@@ -275,11 +326,11 @@ def load_csv_map(fp, rng):
 
     if start is None and len(header_coords) >= 2:
         cand = header_coords[-1]
-        if 0 <= cand[0] < rows and 0 <= cand[1] < cols and board[cand[0]][cand[1]] != "1":
+        if 0 <= cand[0] < rows and 0 <= cand[1] < cols and cell_height(board[cand[0]][cand[1]]) == 0:
             start = cand
 
     if start is None:
-        free = [(r, c) for r in range(rows) for c in range(cols) if board[r][c] == "0"]
+        free = [(r, c) for r in range(rows) for c in range(cols) if board[r][c] == FREE]
         if len(free) < 2:
             raise ValueError(f"Not enough free cells in {fp}")
         start = rng.choice(free)
@@ -294,8 +345,8 @@ def load_csv_map(fp, rng):
                 if (
                     0 <= nr < rows
                     and 0 <= nc < cols
-                    and board[nr][nc] != "1"
                     and (nr, nc) not in visited
+                    and height_ok(cell_height(board[r][c]), cell_height(board[nr][nc]))
                 ):
                     visited.add((nr, nc))
                     queue.append((nr, nc))
@@ -381,6 +432,8 @@ def evaluate_boards(
     end_ok = 0
     reasons = Counter()
     avg_score = 0
+    efficiency = []  # shortest legal path length / bot path length, on boards the bot solved
+    started = time.perf_counter()
     for name, board, start, target, expected in boards:
         ep = run_board_episode(bot, board, start, target, view_radius, max_steps)
         is_exact = ep.path == expected
@@ -388,6 +441,8 @@ def evaluate_boards(
         exact += is_exact
         end_ok += is_end
         reasons[ep.stop_reason] += 1
+        if is_end and ep.path:
+            efficiency.append(len(expected) / len(ep.path))
         total_score = bot.accuracy(
             expected, ep.path, ep.all_scores, is_end, ep.stop_reason
         )
@@ -415,10 +470,16 @@ def evaluate_boards(
     print(
         f"Reached target:    {end_ok}/{total} ({100 * end_ok / total:.2f}%)  <- accuracy"
     )
+    if efficiency:
+        print(
+            f"Path efficiency:   {sum(efficiency) / len(efficiency):.3f}"
+            "  (shortest legal path / bot path, 1.000 = optimal)"
+        )
     print(
         "Stopped by:        "
         + ", ".join(f"{k}={v}" for k, v in sorted(reasons.items()))
     )
+    print(f"Time:              {time.perf_counter() - started:.2f}s")
     return end_ok / total
 
 
@@ -488,7 +549,7 @@ def main():
         "--max-steps",
         type=int,
         default=None,
-        help="safety limit on moves per sample (default (2n+1)^2)",
+        help="safety limit on moves per sample (default (2n+1)^2 for view samples, max(4*(rows+cols), rows*cols/2) for boards)",
     )
     ap.add_argument(
         "-v", "--verbose", action="store_true", help="print the result of every sample"
@@ -529,6 +590,32 @@ def main():
         help="wall probability for generated full boards (default 0.3)",
     )
     ap.add_argument(
+        "--max-height",
+        type=int,
+        default=0,
+        metavar="K",
+        help="generated boards get mountains of height 1..K (cells M1..MK); 0 = none (default 0)",
+    )
+    ap.add_argument(
+        "--mountain-prob",
+        type=float,
+        default=0.2,
+        help="approximate share of a generated board covered by mountains (default 0.2)",
+    )
+    ap.add_argument(
+        "--mountain-style",
+        choices=MOUNTAIN_STYLES,
+        default="ridge",
+        help="'ridge': climbable cone-shaped ranges, 'random': heights jump cell to cell (default ridge)",
+    )
+    ap.add_argument(
+        "--rivers",
+        type=int,
+        default=0,
+        metavar="N",
+        help="number of impassable rivers crossing each generated board (default 0)",
+    )
+    ap.add_argument(
         "--view-size",
         type=int,
         default=5,
@@ -543,7 +630,7 @@ def main():
     ap.add_argument(
         "--boards-dir",
         default=None,
-        help="directory to save generated board sample JSON files before running (default: samples/boards_<ROWS>x<COLS>)",
+        help="directory to save generated board sample JSON files before running (default: samples/boards_<ROWS>x<COLS>, or samples/terrain_<ROWS>x<COLS> when mountains/rivers are on)",
     )
     ap.add_argument(
         "--no-save-boards",
@@ -567,6 +654,17 @@ def main():
             ap.error("--view-size must be an odd integer >= 3 (e.g. 3 or 5)")
         view_radius = (args.view_size - 1) // 2
 
+    if args.max_height < 0 or args.rivers < 0:
+        ap.error("--max-height and --rivers must be >= 0")
+    if not 0.0 <= args.mountain_prob <= 1.0:
+        ap.error("--mountain-prob must be between 0.0 and 1.0")
+    terrain = {
+        "max_height": args.max_height,
+        "mountain_prob": args.mountain_prob if args.max_height > 0 else 0.0,
+        "mountain_style": args.mountain_style,
+        "rivers": args.rivers,
+    }
+
     bot = load_bot(args.bot)
 
     if args.board_size is not None:
@@ -579,7 +677,9 @@ def main():
 
         save_dir = None
         if not args.no_save_boards:
-            save_dir = args.boards_dir or os.path.join("samples", f"boards_{rows}x{cols}")
+            # terrain boards get their own folder so they never overwrite the classic boards_<R>x<C>
+            kind = "terrain" if (args.max_height > 0 or args.rivers > 0) else "boards"
+            save_dir = args.boards_dir or os.path.join("samples", f"{kind}_{rows}x{cols}")
 
         boards = generate_boards(
             args.num_boards,
@@ -588,6 +688,7 @@ def main():
             wall_prob=args.wall_prob,
             seed=args.seed,
             save_dir=save_dir,
+            **terrain,
         )
         if args.train:
             best_args = bot.training(
@@ -627,4 +728,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    main()
