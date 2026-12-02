@@ -1,9 +1,18 @@
 import heapq
 from abc import ABC, abstractmethod
+from collections import deque
 from typing import Any, Sequence
 
 from state_const import DIRS, State
-from terrain import UNKNOWN, cell_height, height_ok
+from terrain import (
+    OUTSIDE,
+    TELEPORT,
+    UNKNOWN,
+    VISION,
+    VISION_RADIUS,
+    cell_height,
+    height_ok,
+)
 
 
 class Bot(ABC):
@@ -22,7 +31,9 @@ class Bot(ABC):
         """
 
     @abstractmethod
-    def accuracy(self, result, path, all_scores, is_end_the_same_cell, stop_reason="exit_view"):
+    def accuracy(
+        self, result, path, all_scores, is_end_the_same_cell, stop_reason="exit_view"
+    ):
         pass
 
     def training(self, evaluate_fn, steps=5):
@@ -30,11 +41,16 @@ class Bot(ABC):
 
 
 class BasicBot(Bot):
-    """Greedy bot with terrain-aware planning and wall-safe scoring.
+    """Greedy bot with terrain-aware planning and safe scoring.
 
-    Terrain: walls and rivers can never be entered, and a move is only legal when
-    |next_height - cur_height| <= 1 (see terrain.py). The bot reads its own height
-    from `state.height` and every other cell's height from the view / `known_map`.
+    Terrain: rivers and the map edge can never be entered, and a move is only legal
+    when |next_height - cur_height| <= 1 (see terrain.py). The bot reads its own
+    height from `state.height` and every other cell's height from the view / `known_map`.
+
+    Special cells: "V" widens the view to 5x5, so the bot grabs one when it is close
+    (VISION_DETOUR). "W" teleports to a random place - a gamble - so the planner never
+    walks over one, and the bot only steps on one as a last resort, when it has no route
+    to the target and nothing left to explore (USE_TELEPORTS).
     """
 
     ARGS = [1, 0.7, 0.01, 0.03, 0.38]
@@ -46,6 +62,13 @@ class BasicBot(Bot):
     #        (the original behaviour - never trades a sure route for a guess).
     PREFER_KNOWN_ROUTE = False
 
+    VISION_DETOUR = (
+        8  # walk at most this many steps out of the way for a "V" cell (0 = never)
+    )
+    USE_TELEPORTS = True  # gamble on a "W" cell when there is no other way forward
+    TELEPORT_FIRST = False  # True: head for the nearest known "W" first (see GambleBot)
+    TELEPORT_MIN_DISTANCE = 0  # ... but only while the target is at least this far away
+
     def build_inputs(self, state):
         size = len(state.view)
         vr, vc = state.view_position
@@ -53,7 +76,20 @@ class BasicBot(Bot):
         old_dist = self._calculate_dist(state.position, state.target)
 
         # Plan on the accumulated known_map -> best direction index (-1 if unknown)
-        best_known_dir = self._known_map_plan_dir(state)
+        best_known_dir = -1
+        if self.TELEPORT_FIRST and old_dist >= self.TELEPORT_MIN_DISTANCE:
+            found = self._nearest_token_dir(state, TELEPORT)
+            if found:
+                best_known_dir = found[0]
+        if best_known_dir < 0:
+            best_known_dir = self._vision_detour_dir(state)
+        if best_known_dir < 0:
+            best_known_dir = self._known_map_plan_dir(state)
+        if best_known_dir < 0 and self.USE_TELEPORTS:
+            # Stuck: no route, nothing left to explore -> gamble on the nearest teleporter
+            found = self._nearest_token_dir(state, TELEPORT)
+            if found:
+                best_known_dir = found[0]
 
         # BFS reachability in local view (shared across 4 directions)
         reachable = self._bfs_reachable(state.view, vr, vc, cur_h)
@@ -61,9 +97,13 @@ class BasicBot(Bot):
         inputs = []
         for d_idx, (dr, dc) in enumerate(DIRS):
             nr, nc = vr + dr, vc + dc
-            # blocked = outside the view, wall, river, or a climb/drop of more than 1
-            is_blocked = not (0 <= nr < size and 0 <= nc < size) or not height_ok(
-                cur_h, cell_height(state.view[nr][nc])
+            # blocked = outside the view, river, a climb/drop of more than 1, or a
+            # teleporter we are not deliberately walking to
+            cell = (
+                state.view[nr][nc] if (0 <= nr < size and 0 <= nc < size) else OUTSIDE
+            )
+            is_blocked = not height_ok(cur_h, cell_height(cell)) or (
+                cell == TELEPORT and best_known_dir != d_idx
             )
             next_pos = (state.position[0] + dr, state.position[1] + dc)
 
@@ -85,9 +125,11 @@ class BasicBot(Bot):
 
             # Revisit penalty: exponential decay — escapes loops in ~2-3 steps
             revisit_count = state.prev_positions.count(next_pos)
-            revisit_score = 0.5 ** revisit_count
+            revisit_score = 0.5**revisit_count
 
-            inputs.append([int(is_blocked), known_score, bfs_free, dir_prio, revisit_score])
+            inputs.append(
+                [int(is_blocked), known_score, bfs_free, dir_prio, revisit_score]
+            )
         return inputs
 
     # ------------------------------------------------------------------
@@ -97,8 +139,9 @@ class BasicBot(Bot):
     def _known_map_plan_dir(self, state):
         """A* on known_map toward the target, or toward the best unexplored frontier (f = g + h).
 
-        Only legal moves are expanded: the next cell must not be a wall / river and
-        its height may differ from the current cell by at most 1. A "frontier" is a
+        Only legal moves are expanded: the next cell must not be a river / outside the
+        map and its height may differ from the current cell by at most 1. Teleporters
+        are never walked over. A "frontier" is a
         known, reachable cell that still has an unknown neighbour. Returns the first
         direction of the chosen route, or -1 if there is none.
         """
@@ -133,9 +176,11 @@ class BasicBot(Bot):
                 if cell is None or cell == UNKNOWN:
                     has_unknown = True
                     continue
+                if cell == TELEPORT:
+                    continue  # a random jump - not part of a plan
                 nb_h = cell_height(cell)
                 if not height_ok(cur_h, nb_h):
-                    continue  # wall, river, or too steep
+                    continue  # river, outside the map, or too steep
                 ng = g + 1
                 if ng < steps.get(nb, ng + 1):
                     steps[nb] = ng
@@ -167,6 +212,51 @@ class BasicBot(Bot):
                 return d_idx
         return -1
 
+    def _nearest_token_dir(self, state, token, max_steps=None):
+        """(first direction, steps) to the nearest known cell equal to `token`, or None.
+
+        Breadth-first over known cells with legal moves only; other teleporters are
+        never walked across. `max_steps` limits how far away the cell may be.
+        """
+        pos = state.position
+        known = state.known_map
+        first = {pos: None}
+        queue = deque([(pos, state.height, 0)])
+        while queue:
+            cur, cur_h, dist = queue.popleft()
+            if max_steps is not None and dist >= max_steps:
+                continue
+            for d_idx, (dr, dc) in enumerate(DIRS):
+                nb = (cur[0] + dr, cur[1] + dc)
+                if nb in first:
+                    continue
+                cell = known.get(nb)
+                if cell is None or cell == UNKNOWN:
+                    continue
+                nb_h = cell_height(cell)
+                if not height_ok(cur_h, nb_h):
+                    continue
+                first_dir = d_idx if cur == pos else first[cur]
+                if cell == token:
+                    return first_dir, dist + 1
+                if cell == TELEPORT:
+                    continue
+                first[nb] = first_dir
+                queue.append((nb, nb_h, dist + 1))
+        return None
+
+    def _vision_detour_dir(self, state):
+        """Direction toward a nearby "V" cell while the view is still smaller than 5x5, else -1."""
+        if self.VISION_DETOUR <= 0 or len(state.view) >= 2 * VISION_RADIUS + 1:
+            return -1
+        remaining = abs(state.position[0] - state.target[0]) + abs(
+            state.position[1] - state.target[1]
+        )
+        found = self._nearest_token_dir(
+            state, VISION, min(self.VISION_DETOUR, remaining // 2)
+        )
+        return found[0] if found else -1
+
     def _bfs_reachable(self, view, start_r, start_c, start_h=0):
         """Return set of (r, c) reachable from (start_r, start_c) in view with legal moves.
 
@@ -180,7 +270,7 @@ class BasicBot(Bot):
             for dr, dc in DIRS:
                 nr, nc = r + dr, c + dc
                 if 0 <= nr < size and 0 <= nc < size and (nr, nc) not in visited:
-                    nh = cell_height(view[nr][nc])
+                    nh = None if view[nr][nc] == TELEPORT else cell_height(view[nr][nc])
                     if height_ok(height[(r, c)], nh):
                         visited.add((nr, nc))
                         height[(nr, nc)] = nh
@@ -193,10 +283,14 @@ class BasicBot(Bot):
         count = 0
         for r in range(size):
             for c in range(size):
-                if dr < 0 and r >= vr: continue
-                if dr > 0 and r <= vr: continue
-                if dc < 0 and c >= vc: continue
-                if dc > 0 and c <= vc: continue
+                if dr < 0 and r >= vr:
+                    continue
+                if dr > 0 and r <= vr:
+                    continue
+                if dc < 0 and c >= vc:
+                    continue
+                if dc > 0 and c <= vc:
+                    continue
                 total += 1
                 if (r, c) in reachable:
                     count += 1
@@ -208,18 +302,22 @@ class BasicBot(Bot):
     def predict(self, inputs):
         results = []
         for inp in inputs:
-            if inp[0] >= 1:          # blocked (wall / river / too steep) — never pick this
+            if (
+                inp[0] >= 1
+            ):  # blocked (river / outside / too steep / teleporter) — never pick this
                 results.append(0.0)
                 continue
             values = self._values(inp)
-            # values[0] is wall weight (unused here since walls already filtered)
+            # values[0] is the blocked weight (unused here since blocked moves are already filtered)
             score = values[1] + values[2] + values[3] + values[4]
             results.append(max(1e-9, score))
         return results
 
-    def accuracy(self, result, path, all_scores, is_end_the_same_cell, stop_reason="exit_view"):
+    def accuracy(
+        self, result, path, all_scores, is_end_the_same_cell, stop_reason="exit_view"
+    ):
         if stop_reason not in ("exit_view", "reached_target"):
-            return -len(result)*20
+            return -len(result) * 20
         right_move = []
         right_move_index = []
         for i in range(len(path)):
@@ -239,12 +337,12 @@ class BasicBot(Bot):
                     total_diff += abs(1 - all_scores[right_move_index[i]][j])
                 else:
                     total_diff += all_scores[right_move_index[i]][j]
-            total_score -= total_diff/4
+            total_score -= total_diff / 4
         if right_move != result:
-            total_score -= len(result)/4 
+            total_score -= len(result) / 4
         if not is_end_the_same_cell:
             total_score -= len(result)
-        return total_score 
+        return total_score
 
     def training(self, evaluate_fn, steps=200, rounds=3):
         best_args = list(self.ARGS)
@@ -267,4 +365,48 @@ class BasicBot(Bot):
                 break
 
         self.ARGS = best_args
-        return best_args
+        return best_args
+
+
+class SafeBot(BasicBot):
+    """Plays it safe: never steps on a teleporter, so the run is not left to luck.
+
+    Teleports are random (see terrain.py), so avoiding them means the bot can never
+    end up in a pocket it can't leave. Generated boards are always solvable without
+    teleporting, so this bot is not hurt by skipping them.
+    """
+
+    USE_TELEPORTS = False
+    TELEPORT_FIRST = False
+
+
+class GambleBot(BasicBot):
+    """Gambles: runs for the nearest teleporter it knows about.
+
+    Teleports land on a random non-river cell, so this bot sometimes ends up next to
+    the treasure and sometimes in a pocket it can never leave ("stuck").
+
+    gamble_distance: only gamble while the treasure is at least this many cells away
+        (Manhattan distance). 0 (default) = gamble as soon as a teleporter is known.
+    """
+
+    TELEPORT_FIRST = True
+
+    def __init__(self, gamble_distance=0):
+        if gamble_distance < 0:
+            raise ValueError("gamble_distance must be >= 0")
+        self.TELEPORT_MIN_DISTANCE = gamble_distance
+
+
+GamblerBot = GambleBot  # old name
+
+STRATEGIES = {"safe": SafeBot, "gamble": GambleBot}
+
+
+def make_bot(strategy="safe", gamble_distance=0):
+    """Build the built-in bot for `strategy` ("safe" or "gamble")."""
+    if strategy == "gamble":
+        return GambleBot(gamble_distance)
+    if strategy == "safe":
+        return SafeBot()
+    raise ValueError(f"strategy must be one of {sorted(STRATEGIES)}, got {strategy!r}")

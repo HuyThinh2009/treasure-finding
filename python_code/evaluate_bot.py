@@ -12,10 +12,15 @@ For every sample the harness:
 
 Directions (index in every list): 0 = up, 1 = right, 2 = down, 3 = left.
 
-Terrain (see terrain.py): the bot can never enter a wall ("1") or a river ("R"), and it
+Terrain (see terrain.py): the bot can never enter a river ("R") or leave the map, and it
 can only step between neighbouring cells whose heights differ by at most 1
 (|next_height - cur_height| <= 1; free ground is height 0, a mountain "M<h>" is height h).
-An illegal move ends the episode with stop reason hit_wall / hit_river / too_steep.
+An illegal move ends the episode with stop reason hit_edge / hit_river / too_steep.
+
+Special cells on full boards: stepping on "V" widens the view from 3x3 to 5x5 for the rest
+of the episode; stepping on "W" teleports the bot to a random non-river cell (pure luck -
+if it lands where the treasure can't be reached the episode ends with stop reason "stuck").
+Pass --seed to make the teleports repeatable.
 
 Usage
   python evaluate_bot.py                                  # built-in BasicBot on ./samples
@@ -33,7 +38,7 @@ import random
 import sys
 import time
 from collections import Counter, deque
-from bot import BasicBot
+from bot import STRATEGIES, make_bot
 from generate_sample import (
     MOUNTAIN_STYLES,
     make_board_sample,
@@ -43,13 +48,19 @@ from generate_sample import (
 from state_const import DIRS, START, Episode, State
 from terrain import (
     FREE,
+    OUTSIDE,
     PLAYER,
+    RIVER,
     TARGET,
-    WALL,
+    TELEPORT,
+    UNKNOWN,
+    VISION,
+    VISION_RADIUS,
     blocked_reason,
     cell_height,
     height_ok,
     is_valid_cell,
+    mountain,
 )
 
 
@@ -67,8 +78,15 @@ def run_episode(bot, sample, max_steps=None):
     reason = "max_steps"
     all_scores = []
     prev_positions = []
+    # The whole view is known from the start (relative to the start cell); everything beyond
+    # its edge is unknown, so the view's border cells are the frontier the planner explores.
+    known_map = {
+        (r - n, c - n): (FREE if view[r][c] == PLAYER else view[r][c])
+        for r in range(size)
+        for c in range(size)
+    }
     for step in range(max_steps):
-        vr, vc = pos[0]+n, pos[1]+n
+        vr, vc = pos[0] + n, pos[1] + n
         state = State(
             view=view,
             position=pos,
@@ -76,6 +94,7 @@ def run_episode(bot, sample, max_steps=None):
             target=target,
             step=step,
             prev_positions=prev_positions,
+            known_map=known_map,
             height=height,
         )
 
@@ -101,7 +120,7 @@ def run_episode(bot, sample, max_steps=None):
             break
         blocked = blocked_reason(height, view[nr][nc])
         if blocked:
-            reason = blocked  # hit_wall / hit_river / too_steep: the bot can't continue
+            reason = blocked  # hit_edge / hit_river / too_steep: the bot can't continue
             break
         height = cell_height(view[nr][nc])
         prev_positions.append(pos)
@@ -122,9 +141,9 @@ def end_position(moves):
 def extract_view(board, pos, view_radius=3):
     """Build a (2*view_radius+1) square view centered on `pos`.
 
-    Cells outside the board are marked as walls ("1"), the target ("T") is
+    Cells outside the board are marked "X" (outside the map), the target ("T") is
     exposed as walkable ("0"), and the center is marked as "P". Rivers ("R") and
-    mountains ("M<h>") are passed through unchanged so the bot can see them.
+    mountains ("M<h>") and the special cells "V" / "W" are passed through unchanged.
     """
     rows = len(board)
     cols = len(board[0])
@@ -141,7 +160,7 @@ def extract_view(board, pos, view_radius=3):
                 cell = board[r][c]
                 row.append(FREE if cell in (PLAYER, TARGET) else cell)
             else:
-                row.append("1")
+                row.append(OUTSIDE)
         view.append(row)
     return view
 
@@ -150,7 +169,6 @@ def generate_boards(
     count,
     rows,
     cols=None,
-    wall_prob=0.3,
     seed=None,
     save_dir=None,
     prefix="board",
@@ -158,12 +176,12 @@ def generate_boards(
 ):
     """Generate `count` full boards, optionally save them as JSON files, and return episodes.
 
-    `terrain` takes max_height, mountain_prob, mountain_style and rivers (see generate_sample.py).
+    `terrain` takes max_height, mountain_prob, mountain_style, rivers, vision and
+    teleports (see generate_sample.py).
     """
     rng = random.Random(seed)
     board_samples = [
-        make_board_sample(rows, cols, wall_prob=wall_prob, rng=rng, **terrain)
-        for _ in range(count)
+        make_board_sample(rows, cols, rng=rng, **terrain) for _ in range(count)
     ]
     if save_dir:
         save_board_samples(board_samples, save_dir, prefix=prefix)
@@ -196,18 +214,55 @@ def boards_from_samples(samples):
     return boards
 
 
-def run_board_episode(bot, board, start, target, view_radius=2, max_steps=None):
+def can_still_win(board, pos, target):
+    """True if from `pos` the target - or another teleporter to gamble on - can still be reached.
+
+    Used only to end hopeless episodes early (stop reason "stuck"); bots never see this.
+    """
+    rows, cols = len(board), len(board[0])
+    seen = {pos}
+    queue = deque([pos])
+    while queue:
+        r, c = queue.popleft()
+        h = cell_height(board[r][c])
+        for dr, dc in DIRS:
+            nr, nc = r + dr, c + dc
+            if (
+                0 <= nr < rows
+                and 0 <= nc < cols
+                and height_ok(h, cell_height(board[nr][nc]))
+            ):
+                if (nr, nc) == target or board[nr][nc] == TELEPORT:
+                    return True
+                if (nr, nc) not in seen:
+                    seen.add((nr, nc))
+                    queue.append((nr, nc))
+    return False
+
+
+def run_board_episode(
+    bot, board, start, target, view_radius=1, max_steps=None, rng=None
+):
     """Run `bot` on a full board using only a local (2*view_radius+1) square view.
 
-    Every move is checked against the terrain rules: walls and rivers can't be
-    entered and neighbouring cells may differ in height by at most 1. A bot that
-    tries an illegal move stops with hit_wall / hit_river / too_steep.
+    Every move is checked against the terrain rules: rivers and the map edge can't
+    be entered and neighbouring cells may differ in height by at most 1. A bot that
+    tries an illegal move stops with hit_edge / hit_river / too_steep.
+
+    Special cells: stepping on "V" raises the view radius to VISION_RADIUS (5x5);
+    stepping on "W" teleports the bot to a random non-river cell (drawn from `rng`,
+    pass a seeded random.Random to repeat it). Arriving somewhere never triggers
+    that cell. After a teleport the bot still receives its true position relative
+    to the start. If it lands where neither the target nor another teleporter can be
+    reached, the episode stops with reason "stuck".
     """
     rows = len(board)
     cols = len(board[0])
     if max_steps is None:
         # generous but bounded: rivers / mountains can force a long detour while exploring
         max_steps = max((rows + cols) * 4, rows * cols // 2)
+    if rng is None:
+        rng = random.Random()
 
     board_pos = start
     rel_target = (target[0] - start[0], target[1] - start[1])
@@ -215,8 +270,11 @@ def run_board_episode(bot, board, start, target, view_radius=2, max_steps=None):
     reason = "max_steps"
     all_scores = []
     prev_positions = []
-    view_center = (view_radius, view_radius)
-    known_map = {}   # rel_pos -> terrain token ("0", "1", "R", "M<h>")
+    known_map = {}  # rel_pos -> terrain token ("0", "M<h>", "R", "V", "W", "X")
+    teleports = 0
+    vision_picked = False
+    destinations = None  # every cell a teleport can land on (built on first use)
+    trail = [start]
 
     for step in range(max_steps):
         if board_pos == target:
@@ -224,6 +282,7 @@ def run_board_episode(bot, board, start, target, view_radius=2, max_steps=None):
             break
 
         view = extract_view(board, board_pos, view_radius)
+        view_center = (view_radius, view_radius)
         rel_pos = (board_pos[0] - start[0], board_pos[1] - start[1])
         height = cell_height(board[board_pos[0]][board_pos[1]])  # "P" / "T" are ground
 
@@ -237,8 +296,9 @@ def run_board_episode(bot, board, start, target, view_radius=2, max_steps=None):
                 )
                 if cell == PLAYER:
                     # The view hides the terrain under the player. It was recorded when the
-                    # bot saw this cell from a neighbour; only the start cell is new (ground).
-                    known_map.setdefault(map_key, FREE)
+                    # bot saw this cell from a neighbour; after a teleport it is new, so
+                    # fall back to what the bot's height implies.
+                    known_map.setdefault(map_key, mountain(height) if height else FREE)
                 else:
                     known_map[map_key] = cell
 
@@ -265,21 +325,54 @@ def run_board_episode(bot, board, start, target, view_radius=2, max_steps=None):
         dr, dc = DIRS[direction]
         nr, nc = board_pos[0] + dr, board_pos[1] + dc
         if not (0 <= nr < rows and 0 <= nc < cols):
-            reason = "hit_wall"  # the edge of the board
+            reason = "hit_edge"  # the edge of the board
             break
         blocked = blocked_reason(height, board[nr][nc])
         if blocked:
-            reason = blocked  # hit_wall / hit_river / too_steep
+            reason = blocked  # hit_edge / hit_river / too_steep
             break
 
         prev_positions.append(rel_pos)
         board_pos = (nr, nc)
         path.append(direction)
+        trail.append(board_pos)
         if board_pos == target:
             reason = "reached_target"
             break
 
-    return Episode(path, board_pos, reason, all_scores=all_scores)
+        token = board[nr][nc]
+        if token == VISION and view_radius < VISION_RADIUS:
+            view_radius = VISION_RADIUS
+            vision_picked = True
+        elif token == TELEPORT:
+            teleports += 1
+            if destinations is None:
+                destinations = [
+                    (r, c)
+                    for r in range(rows)
+                    for c in range(cols)
+                    if cell_height(board[r][c]) is not None
+                ]
+            origin = board_pos
+            while board_pos == origin:
+                board_pos = rng.choice(destinations)
+            trail.append(board_pos)
+            if board_pos == target:
+                reason = "reached_target"
+                break
+            if not can_still_win(board, board_pos, target):
+                reason = "stuck"
+                break
+
+    return Episode(
+        path,
+        board_pos,
+        reason,
+        all_scores=all_scores,
+        teleports=teleports,
+        vision_picked=vision_picked,
+        trail=trail,
+    )
 
 
 def load_csv_map(fp, rng):
@@ -288,7 +381,9 @@ def load_csv_map(fp, rng):
         lines = [line.strip() for line in f if line.strip()]
 
     def is_cell(token):
-        return token in ("P", "T") or (is_valid_cell(token) and token != "?")
+        return token in ("P", "T") or (
+            is_valid_cell(token) and token not in (UNKNOWN, OUTSIDE)
+        )
 
     grid_start = None
     for idx, line in enumerate(lines):
@@ -313,7 +408,7 @@ def load_csv_map(fp, rng):
 
     rows = len(raw_rows)
     cols = max(len(r) for r in raw_rows)
-    board = [r + [WALL] * (cols - len(r)) for r in raw_rows]
+    board = [r + [RIVER] * (cols - len(r)) for r in raw_rows]
 
     start = None
     target = None
@@ -326,7 +421,11 @@ def load_csv_map(fp, rng):
 
     if start is None and len(header_coords) >= 2:
         cand = header_coords[-1]
-        if 0 <= cand[0] < rows and 0 <= cand[1] < cols and cell_height(board[cand[0]][cand[1]]) == 0:
+        if (
+            0 <= cand[0] < rows
+            and 0 <= cand[1] < cols
+            and cell_height(board[cand[0]][cand[1]]) == 0
+        ):
             start = cand
 
     if start is None:
@@ -390,9 +489,10 @@ def load_samples(path, seed=None):
     return samples
 
 
-def load_bot(spec):
+def load_bot(spec, strategy="safe", gamble_distance=0):
+    """Custom bot from `spec` (module:ClassName), else the built-in bot for `strategy`."""
     if not spec:
-        return BasicBot()
+        return make_bot(strategy, gamble_distance)
     if ":" not in spec:
         raise SystemExit("--bot must look like module:ClassName (e.g. my_model:MyBot)")
     module_name, class_name = spec.split(":", 1)
@@ -409,14 +509,23 @@ def score_bot(bot, samples, max_steps=None):
         ep = run_episode(bot, sample, max_steps)
         expected = sample["result"]
         is_end = ep.final_position == end_position(expected)
-        total_score += bot.accuracy(expected, ep.path, ep.all_scores, is_end, ep.stop_reason)
+        total_score += bot.accuracy(
+            expected, ep.path, ep.all_scores, is_end, ep.stop_reason
+        )
     return total_score / len(samples)
 
 
-def score_board_bot(bot, boards, view_radius=3, max_steps=None):
+def episode_rng(seed, name):
+    """Teleport randomness of one board: repeatable when a seed is given, random otherwise."""
+    return random.Random(f"{seed}:{name}") if seed is not None else random.Random()
+
+
+def score_board_bot(bot, boards, view_radius=1, max_steps=None, seed=None):
     total_score = 0
     for name, board, start, target, expected in boards:
-        ep = run_board_episode(bot, board, start, target, view_radius, max_steps)
+        ep = run_board_episode(
+            bot, board, start, target, view_radius, max_steps, episode_rng(seed, name)
+        )
         is_end = ep.final_position == target
         total_score += bot.accuracy(
             expected, ep.path, ep.all_scores, is_end, ep.stop_reason
@@ -425,23 +534,42 @@ def score_board_bot(bot, boards, view_radius=3, max_steps=None):
 
 
 def evaluate_boards(
-    bot, boards, view_radius=3, max_steps=None, verbose=False, verbose_failed=False
+    bot,
+    boards,
+    view_radius=1,
+    max_steps=None,
+    verbose=False,
+    verbose_failed=False,
+    seed=None,
 ):
     total = len(boards)
     exact = 0
     end_ok = 0
     reasons = Counter()
     avg_score = 0
-    efficiency = []  # shortest legal path length / bot path length, on boards the bot solved
+    efficiency = (
+        []
+    )  # shortest legal path length / bot path length, on boards the bot solved
+    teleported = 0  # boards where the bot stepped on a teleporter
+    teleported_ok = 0  # ... and still reached the target
+    vision_boards = 0  # boards where the bot picked up a vision cell
     started = time.perf_counter()
     for name, board, start, target, expected in boards:
-        ep = run_board_episode(bot, board, start, target, view_radius, max_steps)
+        ep = run_board_episode(
+            bot, board, start, target, view_radius, max_steps, episode_rng(seed, name)
+        )
         is_exact = ep.path == expected
         is_end = ep.final_position == target
         exact += is_exact
         end_ok += is_end
         reasons[ep.stop_reason] += 1
-        if is_end and ep.path:
+        if ep.teleports:
+            teleported += 1
+            teleported_ok += is_end
+        vision_boards += ep.vision_picked
+        if (
+            is_end and ep.path and not ep.teleports
+        ):  # a teleport shortcut would skew this
             efficiency.append(len(expected) / len(ep.path))
         total_score = bot.accuracy(
             expected, ep.path, ep.all_scores, is_end, ep.stop_reason
@@ -464,16 +592,19 @@ def evaluate_boards(
     print()
     print(f"Boards:            {total}")
     print(f"Average score:     {avg_score / total:.2f}")
-    print(
-        f"Exact path match:  {exact}/{total} ({100 * exact / total:.2f}%)"
-    )
+    print(f"Exact path match:  {exact}/{total} ({100 * exact / total:.2f}%)")
     print(
         f"Reached target:    {end_ok}/{total} ({100 * end_ok / total:.2f}%)  <- accuracy"
     )
     if efficiency:
         print(
             f"Path efficiency:   {sum(efficiency) / len(efficiency):.3f}"
-            "  (shortest legal path / bot path, 1.000 = optimal)"
+            "  (shortest legal path / bot path, 1.000 = optimal; boards without teleports)"
+        )
+    if teleported or vision_boards:
+        print(
+            f"Special cells:     teleported on {teleported} boards "
+            f"(reached target anyway: {teleported_ok}), vision picked on {vision_boards} boards"
         )
     print(
         "Stopped by:        "
@@ -497,7 +628,9 @@ def evaluate(bot, samples, max_steps=None, verbose=False, verbose_failed=False):
         exact += is_exact
         end_ok += is_end
         reasons[ep.stop_reason] += 1
-        total_score = bot.accuracy(sample["result"], ep.path, ep.all_scores, is_end, ep.stop_reason)
+        total_score = bot.accuracy(
+            sample["result"], ep.path, ep.all_scores, is_end, ep.stop_reason
+        )
         AVG_score += total_score
         if verbose:
             tag = "OK  " if is_exact else "FAIL"
@@ -543,7 +676,20 @@ def main():
         "-b",
         "--bot",
         default=None,
-        help="your bot as module:ClassName (default: built-in BasicBot)",
+        help="your bot as module:ClassName (default: the built-in bot chosen by --strategy)",
+    )
+    ap.add_argument(
+        "--strategy",
+        choices=sorted(STRATEGIES),
+        default="safe",
+        help="built-in bot: 'safe' never steps on a teleporter, 'gamble' runs for teleporters (default safe)",
+    )
+    ap.add_argument(
+        "--gamble-distance",
+        type=int,
+        default=0,
+        metavar="N",
+        help="--strategy gamble only: gamble while the treasure is at least N cells away (default 0 = always)",
     )
     ap.add_argument(
         "--max-steps",
@@ -584,23 +730,17 @@ def main():
         help="number of full boards to generate when --board-size is used (default 50)",
     )
     ap.add_argument(
-        "--wall-prob",
-        type=float,
-        default=0.3,
-        help="wall probability for generated full boards (default 0.3)",
-    )
-    ap.add_argument(
         "--max-height",
         type=int,
-        default=0,
+        default=3,
         metavar="K",
-        help="generated boards get mountains of height 1..K (cells M1..MK); 0 = none (default 0)",
+        help="generated boards get mountains of height 1..K (cells M1..MK); 0 = none (default 3)",
     )
     ap.add_argument(
         "--mountain-prob",
         type=float,
-        default=0.2,
-        help="approximate share of a generated board covered by mountains (default 0.2)",
+        default=0.3,
+        help="approximate share of a generated board covered by mountains (default 0.3)",
     )
     ap.add_argument(
         "--mountain-style",
@@ -611,15 +751,29 @@ def main():
     ap.add_argument(
         "--rivers",
         type=int,
-        default=0,
+        default=1,
         metavar="N",
-        help="number of impassable rivers crossing each generated board (default 0)",
+        help="number of impassable rivers crossing each generated board (default 1)",
+    )
+    ap.add_argument(
+        "--vision",
+        type=int,
+        default=2,
+        metavar="N",
+        help="number of 'V' cells per generated board; stepping on one widens the view to 5x5 (default 2)",
+    )
+    ap.add_argument(
+        "--teleports",
+        type=int,
+        default=2,
+        metavar="N",
+        help="number of 'W' cells per generated board; stepping on one teleports the bot to a random non-river cell (default 2)",
     )
     ap.add_argument(
         "--view-size",
         type=int,
-        default=5,
-        help="odd view window size (e.g. 3 for 3x3, 5 for 5x5; default 5)",
+        default=3,
+        help="starting view window size (odd; 3 for 3x3, 5 for 5x5; default 3). On boards a 'V' cell upgrades it to 5x5",
     )
     ap.add_argument(
         "--view-radius",
@@ -630,7 +784,7 @@ def main():
     ap.add_argument(
         "--boards-dir",
         default=None,
-        help="directory to save generated board sample JSON files before running (default: samples/boards_<ROWS>x<COLS>, or samples/terrain_<ROWS>x<COLS> when mountains/rivers are on)",
+        help="directory to save generated board sample JSON files before running (default: samples/terrain_<ROWS>x<COLS>)",
     )
     ap.add_argument(
         "--no-save-boards",
@@ -641,7 +795,7 @@ def main():
         "--seed",
         type=int,
         default=None,
-        help="random seed for generated full boards",
+        help="random seed for generated full boards and for teleport destinations",
     )
     args = ap.parse_args()
 
@@ -654,8 +808,8 @@ def main():
             ap.error("--view-size must be an odd integer >= 3 (e.g. 3 or 5)")
         view_radius = (args.view_size - 1) // 2
 
-    if args.max_height < 0 or args.rivers < 0:
-        ap.error("--max-height and --rivers must be >= 0")
+    if min(args.max_height, args.rivers, args.vision, args.teleports) < 0:
+        ap.error("--max-height, --rivers, --vision and --teleports must be >= 0")
     if not 0.0 <= args.mountain_prob <= 1.0:
         ap.error("--mountain-prob must be between 0.0 and 1.0")
     terrain = {
@@ -663,9 +817,13 @@ def main():
         "mountain_prob": args.mountain_prob if args.max_height > 0 else 0.0,
         "mountain_style": args.mountain_style,
         "rivers": args.rivers,
+        "vision": args.vision,
+        "teleports": args.teleports,
     }
 
-    bot = load_bot(args.bot)
+    if args.gamble_distance < 0:
+        ap.error("--gamble-distance must be >= 0")
+    bot = load_bot(args.bot, args.strategy, args.gamble_distance)
 
     if args.board_size is not None:
         if len(args.board_size) == 1:
@@ -677,28 +835,35 @@ def main():
 
         save_dir = None
         if not args.no_save_boards:
-            # terrain boards get their own folder so they never overwrite the classic boards_<R>x<C>
-            kind = "terrain" if (args.max_height > 0 or args.rivers > 0) else "boards"
-            save_dir = args.boards_dir or os.path.join("samples", f"{kind}_{rows}x{cols}")
+            save_dir = args.boards_dir or os.path.join(
+                "samples", f"terrain_{rows}x{cols}"
+            )
 
         boards = generate_boards(
             args.num_boards,
             rows,
             cols,
-            wall_prob=args.wall_prob,
             seed=args.seed,
             save_dir=save_dir,
             **terrain,
         )
         if args.train:
             best_args = bot.training(
-                lambda b: score_board_bot(b, boards, view_radius, args.max_steps),
+                lambda b: score_board_bot(
+                    b, boards, view_radius, args.max_steps, args.seed
+                ),
                 steps=args.steps,
             )
             print(f"Best ARGS: {best_args}")
 
         evaluate_boards(
-            bot, boards, view_radius, args.max_steps, args.verbose, args.verbose_failed
+            bot,
+            boards,
+            view_radius,
+            args.max_steps,
+            args.verbose,
+            args.verbose_failed,
+            args.seed,
         )
         return
 
@@ -707,13 +872,21 @@ def main():
         boards = boards_from_samples(samples)
         if args.train:
             best_args = bot.training(
-                lambda b: score_board_bot(b, boards, view_radius, args.max_steps),
+                lambda b: score_board_bot(
+                    b, boards, view_radius, args.max_steps, args.seed
+                ),
                 steps=args.steps,
             )
             print(f"Best ARGS: {best_args}")
 
         evaluate_boards(
-            bot, boards, view_radius, args.max_steps, args.verbose, args.verbose_failed
+            bot,
+            boards,
+            view_radius,
+            args.max_steps,
+            args.verbose,
+            args.verbose_failed,
+            args.seed,
         )
         return
 
@@ -728,4 +901,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    main()
