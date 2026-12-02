@@ -5,17 +5,21 @@ target is always down-right of the player.
 
 Each file looks like:
 {
-  "view": [["1","0","1"], ["0","P","0"], ["0","1","0"]],   # (2n+1) x (2n+1)
+  "view": [["0","M1","0"], ["0","P","R"], ["0","M2","0"]],   # (2n+1) x (2n+1)
   "target": {"row": 10, "column": 10},
   "result": [1, 2]
 }
 
 Cells (see terrain.py)
-- "0" = free ground (height 0), "1" = wall, "P" = the player (always the centre).
-- "R" = river: the bot cannot swim, so it can never enter a river cell.
+- "0" = free ground (height 0), "P" = the player (always the centre).
 - "M<h>" = mountain of height h (1 <= h <= --max-height), e.g. "M1", "M2", "M3".
   The bot may only step between neighbouring cells whose heights differ by at
   most 1 (|next_height - cur_height| <= 1); ground counts as height 0.
+  There are no walls: the old wall "1" is just a mountain of height 1.
+- "R" = river: the bot cannot swim, so it can never enter a river cell.
+- "X" = outside the map (only with --wall-outside-map).
+- Full boards (--board-size) can also hold "V" vision pickups (widen the view to
+  5x5) and "W" teleporters (jump to a random non-river cell).
 
 Rules
 - The cell at view offset (dr, dc) from P has absolute position (dr, dc).
@@ -28,7 +32,7 @@ Examples
   python generate_sample.py -f 10                  # 10 files in ./samples
   python generate_sample.py -f 100 -n 3 -o out     # 100 files, 7x7 views, in ./out
   python generate_sample.py -f 5 --seed 42 --wall-outside-map
-  python generate_sample.py -f 20 --board-size 30 --max-height 3 --rivers 2 --wall-prob 0.1
+  python generate_sample.py -f 20 --board-size 30 --max-height 4 --rivers 2 --vision 3 --teleports 2
 """
 
 import argparse
@@ -38,7 +42,16 @@ import os
 import random
 from collections import deque
 
-from terrain import FREE, RIVER, WALL, cell_height, height_ok, mountain
+from terrain import (
+    FREE,
+    OUTSIDE,
+    RIVER,
+    TELEPORT,
+    VISION,
+    cell_height,
+    height_ok,
+    mountain,
+)
 
 PLAYER = (0, 0)  # absolute position of the player, always
 TARGET = (10, 10)  # (row, column), always fixed
@@ -50,13 +63,15 @@ def manhattan(a, b):
 
 
 MOUNTAIN_STYLES = ("ridge", "random")
-RIDGE_JITTER = 0.1  # chance that a ridge cell is nudged by +-1, which makes the odd cliff / pass
+RIDGE_JITTER = (
+    0.1  # chance that a ridge cell is nudged by +-1, which makes the odd cliff / pass
+)
 
 
 def paint_mountains(grid, rng, max_height, mountain_prob, style="ridge"):
     """Overlay mountains of height 1..max_height on the free ("0") cells of `grid`.
 
-    Walls are never overwritten. `mountain_prob` is the approximate share of the
+    Rivers are never overwritten. `mountain_prob` is the approximate share of the
     grid that ends up as mountain.
 
     style="random": every free cell independently becomes a mountain with a
@@ -68,7 +83,9 @@ def paint_mountains(grid, rng, max_height, mountain_prob, style="ridge"):
     if max_height < 1 or mountain_prob <= 0:
         return
     if style not in MOUNTAIN_STYLES:
-        raise ValueError(f"mountain style must be one of {MOUNTAIN_STYLES}, got {style!r}")
+        raise ValueError(
+            f"mountain style must be one of {MOUNTAIN_STYLES}, got {style!r}"
+        )
     rows, cols = len(grid), len(grid[0])
 
     if style == "random":
@@ -81,7 +98,9 @@ def paint_mountains(grid, rng, max_height, mountain_prob, style="ridge"):
     heights = [[0] * cols for _ in range(rows)]
     wanted = mountain_prob * rows * cols
     covered = 0
-    for _ in range(rows * cols // 2 + 10):  # bounded, even if walls make `wanted` unreachable
+    for _ in range(
+        rows * cols // 2 + 10
+    ):  # bounded, even if rivers make `wanted` unreachable
         if covered >= wanted:
             break
         pr, pc = rng.randrange(rows), rng.randrange(cols)
@@ -105,7 +124,7 @@ def paint_mountains(grid, rng, max_height, mountain_prob, style="ridge"):
 def paint_rivers(grid, rng, count):
     """Draw `count` meandering one-cell-wide rivers ("R") from one edge of `grid` to the opposite one.
 
-    Rivers overwrite whatever was there (walls, mountains, ground). The cells of one
+    Rivers overwrite whatever was there (mountains, ground). The cells of one
     river are 4-connected, so nothing can slip through it diagonally.
     """
     rows, cols = len(grid), len(grid[0])
@@ -116,7 +135,10 @@ def paint_rivers(grid, rng, count):
         pos = rng.randrange(lo, max(lo + 1, width - lo))
         for i in range(length):
             nxt = min(width - 1, max(0, pos + rng.choice((-1, 0, 0, 1))))
-            for across in {pos, nxt}:  # a sideways jog paints both cells, keeping the river connected
+            for across in {
+                pos,
+                nxt,
+            }:  # a sideways jog paints both cells, keeping the river connected
                 r, c = (i, across) if vertical else (across, i)
                 grid[r][c] = RIVER
             pos = nxt
@@ -124,28 +146,24 @@ def paint_rivers(grid, rng, count):
 
 def generate_view(
     n,
-    wall_prob,
     rng,
     wall_outside_map,
-    max_height=0,
-    mountain_prob=0.0,
+    max_height=3,
+    mountain_prob=0.3,
     mountain_style="ridge",
-    rivers=0,
+    rivers=1,
 ):
     size = 2 * n + 1
-    view = [
-        [WALL if rng.random() < wall_prob else FREE for _ in range(size)]
-        for _ in range(size)
-    ]
+    view = [[FREE] * size for _ in range(size)]
     paint_mountains(view, rng, max_height, mountain_prob, mountain_style)
     paint_rivers(view, rng, rivers)
 
-    # Optionally treat cells with negative row/column (outside the map) as walls.
+    # Optionally mark cells with negative row/column (outside the map) as "X".
     if wall_outside_map:
         for r in range(size):
             for c in range(size):
                 if PLAYER[0] + r - n < 0 or PLAYER[1] + c - n < 0:
-                    view[r][c] = WALL
+                    view[r][c] = OUTSIDE
 
     view[n][n] = "P"
 
@@ -162,13 +180,11 @@ def carve_path(board, start, target, rng):
 
     A Dijkstra search finds the route that needs the fewest cells changed. Every
     cell can be entered in two ways: "as is" (free ground or a mountain, cost 0)
-    or "flattened" to free ground (cost 1) - that is how a wall, a river or a
-    mountain gets broken through (a ford / a pass). Neighbouring cells on the
+    or "flattened" to free ground (cost 1) - that is how a river or a mountain
+    gets broken through (a ford / a pass). Neighbouring cells on the
     route must differ in height by at most 1, so a route over mountains is only
     used when its slopes are actually climbable.
 
-    With no mountains or rivers on the board this is exactly the classic
-    "break the fewest walls" search.
     """
     rows, cols = len(board), len(board[0])
 
@@ -222,33 +238,87 @@ def carve_path(board, start, target, rng):
         cur = prev[cur]
 
 
+def _path_cells(start, path):
+    cells = [start]
+    r, c = start
+    for d in path:
+        r, c = r + DIRS[d][0], c + DIRS[d][1]
+        cells.append((r, c))
+    return cells
+
+
+def _reachable_from(board, start):
+    """All cells the player can walk to from `start` with legal moves (teleporters excluded)."""
+    rows, cols = len(board), len(board[0])
+    seen = {start}
+    queue = deque([start])
+    while queue:
+        r, c = queue.popleft()
+        h = cell_height(board[r][c])
+        for dr, dc in DIRS:
+            nr, nc = r + dr, c + dc
+            if (
+                0 <= nr < rows
+                and 0 <= nc < cols
+                and (nr, nc) not in seen
+                and board[nr][nc] != TELEPORT
+                and height_ok(h, cell_height(board[nr][nc]))
+            ):
+                seen.add((nr, nc))
+                queue.append((nr, nc))
+    return seen
+
+
+def place_specials(board, start, target, rng, vision, teleports):
+    """Put `vision` "V" cells and `teleports` "W" cells on free ground the player can walk to.
+
+    Teleporters stay off one shortest legal route, so a board can always be solved
+    without gambling on a teleport. Fewer cells are placed if the board is too small.
+    """
+    if vision <= 0 and teleports <= 0:
+        return
+    on_route = set(_path_cells(start, shortest_board_path(board, start, target)))
+    free = sorted(
+        cell
+        for cell in _reachable_from(board, start)
+        if board[cell[0]][cell[1]] == FREE and cell not in (start, target)
+    )
+    rng.shuffle(free)
+    for cell in free[:vision]:
+        board[cell[0]][cell[1]] = VISION
+    for cell in [c for c in free[vision:] if c not in on_route][:teleports]:
+        board[cell[0]][cell[1]] = TELEPORT
+
+
 def generate_board(
     rows,
     cols=None,
-    wall_prob=0.3,
     rng=None,
     seed=None,
     start_symbol="P",
     target_symbol="T",
-    max_height=0,
-    mountain_prob=0.0,
+    max_height=3,
+    mountain_prob=0.3,
     mountain_style="ridge",
-    rivers=0,
+    rivers=1,
+    vision=2,
+    teleports=2,
 ):
     """Create a full rows x cols board guaranteed to have a legal path from start to target.
 
     Args:
         rows: Number of rows (also used as cols if cols is None).
         cols: Number of columns. Defaults to rows (square board).
-        wall_prob: Probability that a cell starts as a wall ("1").
         rng: Optional random.Random instance.
         seed: Optional seed used when rng is None.
         start_symbol: Symbol placed at the random start cell (default "P").
         target_symbol: Symbol placed at the random target cell (default "T").
-        max_height: Tallest mountain ("M<max_height>"). 0 (default) = no mountains.
+        max_height: Tallest mountain ("M<max_height>"). 0 = no mountains.
         mountain_prob: Approximate share of the board covered by mountains.
         mountain_style: "ridge" (climbable cone-shaped ranges) or "random" (heights jump).
         rivers: Number of rivers ("R") crossing the board edge to edge.
+        vision: Number of "V" cells that widen the bot's view to 5x5.
+        teleports: Number of "W" cells that teleport the bot to a random non-river cell.
 
     Returns:
         (board, start, target) where board is a 2D list of strings, and
@@ -258,20 +328,15 @@ def generate_board(
         cols = rows
     if rows < 1 or cols < 1 or rows * cols < 2:
         raise ValueError("Board must have at least 2 cells so start != target.")
-    if not 0.0 <= wall_prob <= 1.0:
-        raise ValueError("wall_prob must be between 0.0 and 1.0.")
     if not 0.0 <= mountain_prob <= 1.0:
         raise ValueError("mountain_prob must be between 0.0 and 1.0.")
-    if max_height < 0 or rivers < 0:
-        raise ValueError("max_height and rivers must be >= 0.")
+    if min(max_height, rivers, vision, teleports) < 0:
+        raise ValueError("max_height, rivers, vision and teleports must be >= 0.")
 
     if rng is None:
         rng = random.Random(seed)
 
-    board = [
-        [WALL if rng.random() < wall_prob else FREE for _ in range(cols)]
-        for _ in range(rows)
-    ]
+    board = [[FREE] * cols for _ in range(rows)]
     paint_mountains(board, rng, max_height, mountain_prob, mountain_style)
     paint_rivers(board, rng, rivers)
 
@@ -284,6 +349,7 @@ def generate_board(
     board[target[0]][target[1]] = FREE
 
     carve_path(board, start, target, rng)
+    place_specials(board, start, target, rng, vision, teleports)
 
     board[start[0]][start[1]] = start_symbol
     board[target[0]][target[1]] = target_symbol
@@ -293,8 +359,9 @@ def generate_board(
 def shortest_board_path(board, start, target):
     """Return a shortest legal path (list of direction indices) from start to target.
 
-    A move is legal when the next cell is walkable (not a wall / river) and its
-    height differs from the current cell by at most 1.
+    A move is legal when the next cell is walkable (not a river) and its height
+    differs from the current cell by at most 1. Teleporters ("W") are never used:
+    they would send the bot somewhere random, so the reference route avoids them.
     """
     rows = len(board)
     cols = len(board[0])
@@ -312,6 +379,7 @@ def shortest_board_path(board, start, target):
                 0 <= nr < rows
                 and 0 <= nc < cols
                 and (nr, nc) not in prev
+                and board[nr][nc] != TELEPORT
                 and height_ok(h, cell_height(board[nr][nc]))
             ):
                 prev[(nr, nc)] = ((r, c), d)
@@ -330,15 +398,13 @@ def shortest_board_path(board, start, target):
     return path
 
 
-def make_board_sample(rows, cols=None, wall_prob=0.3, rng=None, seed=None, **terrain):
+def make_board_sample(rows, cols=None, rng=None, seed=None, **terrain):
     """Generate a full board sample dict with start, target, and shortest result path.
 
     `terrain` takes the optional generate_board() settings: max_height,
-    mountain_prob, mountain_style, rivers.
+    mountain_prob, mountain_style, rivers, vision, teleports.
     """
-    board, start, target = generate_board(
-        rows, cols, wall_prob=wall_prob, rng=rng, seed=seed, **terrain
-    )
+    board, start, target = generate_board(rows, cols, rng=rng, seed=seed, **terrain)
     result = shortest_board_path(board, start, target)
     return {
         "board": board,
@@ -439,9 +505,9 @@ def ends_on_edge(path, n):
     return r in (0, size - 1) or c in (0, size - 1)
 
 
-def make_sample(n, wall_prob, rng, min_path, wall_outside_map, max_tries=10000, **terrain):
+def make_sample(n, rng, min_path, wall_outside_map, max_tries=10000, **terrain):
     for _ in range(max_tries):
-        view = generate_view(n, wall_prob, rng, wall_outside_map, **terrain)
+        view = generate_view(n, rng, wall_outside_map, **terrain)
         path = solve(view, n)
         # keep only samples where P can reach the edge of the view
         if len(path) >= min_path and ends_on_edge(path, n):
@@ -452,7 +518,7 @@ def make_sample(n, wall_prob, rng, min_path, wall_outside_map, max_tries=10000, 
             }
     raise RuntimeError(
         "Could not generate a sample with the requested constraints; "
-        "try a lower --wall-prob, --mountain-prob, --rivers or --min-path."
+        "try a lower --mountain-prob, --rivers or --min-path."
     )
 
 
@@ -496,23 +562,17 @@ def main():
         help="view distance from centre; view size is (2n+1)x(2n+1) (default 2)",
     )
     ap.add_argument(
-        "--wall-prob",
-        type=float,
-        default=0.3,
-        help="probability that a cell is a wall '1' (default 0.3)",
-    )
-    ap.add_argument(
         "--max-height",
         type=int,
-        default=0,
+        default=3,
         metavar="K",
-        help="add mountains of height 1..K (cells 'M1'..'MK'); 0 = no mountains (default 0)",
+        help="mountains have height 1..K (cells 'M1'..'MK'); 0 = no mountains (default 3)",
     )
     ap.add_argument(
         "--mountain-prob",
         type=float,
-        default=0.2,
-        help="approximate share of the map covered by mountains when --max-height > 0 (default 0.2)",
+        default=0.3,
+        help="approximate share of the map covered by mountains (default 0.3)",
     )
     ap.add_argument(
         "--mountain-style",
@@ -523,9 +583,23 @@ def main():
     ap.add_argument(
         "--rivers",
         type=int,
-        default=0,
+        default=1,
         metavar="N",
-        help="number of rivers ('R', impassable) crossing the map edge to edge (default 0)",
+        help="number of rivers ('R', impassable) crossing the map edge to edge (default 1)",
+    )
+    ap.add_argument(
+        "--vision",
+        type=int,
+        default=2,
+        metavar="N",
+        help="full boards only: number of 'V' cells that widen the bot's view to 5x5 (default 2)",
+    )
+    ap.add_argument(
+        "--teleports",
+        type=int,
+        default=2,
+        metavar="N",
+        help="full boards only: number of 'W' cells that teleport the bot to a random non-river cell (default 2)",
     )
     ap.add_argument(
         "--min-path",
@@ -536,7 +610,7 @@ def main():
     ap.add_argument(
         "--wall-outside-map",
         action="store_true",
-        help="mark cells with negative row/column (outside the map) as walls",
+        help="mark cells with negative row/column (outside the map) as 'X' (never walkable)",
     )
     ap.add_argument(
         "--board-size",
@@ -557,14 +631,15 @@ def main():
         ap.error("--max-height must be >= 0")
     if not 0.0 <= args.mountain_prob <= 1.0:
         ap.error("--mountain-prob must be between 0.0 and 1.0")
-    if args.rivers < 0:
-        ap.error("--rivers must be >= 0")
+    if min(args.rivers, args.vision, args.teleports) < 0:
+        ap.error("--rivers, --vision and --teleports must be >= 0")
     terrain = {
         "max_height": args.max_height,
         "mountain_prob": args.mountain_prob if args.max_height > 0 else 0.0,
         "mountain_style": args.mountain_style,
         "rivers": args.rivers,
     }
+    specials = {"vision": args.vision, "teleports": args.teleports}  # full boards only
 
     os.makedirs(args.output_dir, exist_ok=True)
     rng = random.Random(args.seed)
@@ -577,7 +652,7 @@ def main():
         else:
             ap.error("--board-size accepts 1 (ROWS) or 2 (ROWS COLS) integers")
         samples = [
-            make_board_sample(rows, cols, wall_prob=args.wall_prob, rng=rng, **terrain)
+            make_board_sample(rows, cols, rng=rng, **terrain, **specials)
             for _ in range(args.files)
         ]
         prefix = "board" if args.prefix == "sample" else args.prefix
@@ -591,7 +666,7 @@ def main():
 
     for i in range(1, args.files + 1):
         sample = make_sample(
-            args.n, args.wall_prob, rng, args.min_path, args.wall_outside_map, **terrain
+            args.n, rng, args.min_path, args.wall_outside_map, **terrain
         )
         path = os.path.join(args.output_dir, f"{args.prefix}_{i:0{width}d}.json")
         with open(path, "w", encoding="utf-8") as f:
