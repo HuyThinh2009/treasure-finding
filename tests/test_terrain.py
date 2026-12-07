@@ -103,9 +103,15 @@ class GeneratorTests(unittest.TestCase):
                 for rivers in (0, 2):
                     for seed in range(15):
                         s = make_board_sample(
-                            14, 18, rng=random.Random(seed),
-                            max_height=k, mountain_prob=0.3, mountain_style=style, rivers=rivers,
-                            vision=2, teleports=3,
+                            14,
+                            18,
+                            rng=random.Random(seed),
+                            max_height=k,
+                            mountain_prob=0.3,
+                            mountain_style=style,
+                            rivers=rivers,
+                            vision=2,
+                            teleports=3,
                         )
                         b = s["board"]
                         self.assertLessEqual(max_height_of(b), k)
@@ -113,18 +119,30 @@ class GeneratorTests(unittest.TestCase):
                         for d in s["result"]:
                             nr, nc = r + DIRS[d][0], c + DIRS[d][1]
                             self.assertTrue(can_step(b[r][c], b[nr][nc]))
-                            self.assertNotEqual(b[nr][nc], "W")  # reference route never teleports
+                            self.assertNotEqual(
+                                b[nr][nc], "W"
+                            )  # reference route never teleports
                             r, c = nr, nc
-                        self.assertEqual((r, c), (s["target"]["row"], s["target"]["column"]))
+                        self.assertEqual(
+                            (r, c), (s["target"]["row"], s["target"]["column"])
+                        )
 
     def test_heights_use_the_whole_range(self):
-        s = make_board_sample(40, 40, rng=random.Random(1),
-                              max_height=4, mountain_prob=0.4, mountain_style="random")
+        s = make_board_sample(
+            40,
+            40,
+            rng=random.Random(1),
+            max_height=4,
+            mountain_prob=0.4,
+            mountain_style="random",
+        )
         seen = {cell_height(c) for row in s["board"] for c in row}
         self.assertTrue({0, 1, 2, 3, 4} <= seen)
 
     def test_rivers_and_specials_are_placed(self):
-        s = make_board_sample(20, 20, rng=random.Random(2), rivers=2, vision=3, teleports=4)
+        s = make_board_sample(
+            20, 20, rng=random.Random(2), rivers=2, vision=3, teleports=4
+        )
         flat = [c for row in s["board"] for c in row]
         self.assertIn("R", flat)
         self.assertEqual(flat.count("V"), 3)
@@ -132,17 +150,28 @@ class GeneratorTests(unittest.TestCase):
 
     def test_no_walls_are_generated(self):
         s = make_board_sample(30, 30, rng=random.Random(3), max_height=4)
-        self.assertNotIn("1", [c for row in s["board"] for c in row if c == "1" and False])
+        self.assertNotIn(
+            "1", [c for row in s["board"] for c in row if c == "1" and False]
+        )
         self.assertTrue(all(is_valid_cell(c) for row in s["board"] for c in row))
 
     def test_everything_can_be_switched_off(self):
-        s = make_board_sample(20, 20, rng=random.Random(2), max_height=0, rivers=0, vision=0, teleports=0)
+        s = make_board_sample(
+            20, 20, rng=random.Random(2), max_height=0, rivers=0, vision=0, teleports=0
+        )
         self.assertTrue(all(c in "0PT" for row in s["board"] for c in row))
 
     def test_view_samples_with_terrain(self):
         for seed in range(20):
-            s = make_sample(3, random.Random(seed), 1, False,
-                            max_height=3, mountain_prob=0.3, rivers=1)
+            s = make_sample(
+                3,
+                random.Random(seed),
+                1,
+                False,
+                max_height=3,
+                mountain_prob=0.3,
+                rivers=1,
+            )
             self.assertEqual(s["view"][3][3], "P")
 
 
@@ -150,29 +179,49 @@ class BotTests(unittest.TestCase):
     def test_bot_never_makes_an_illegal_move(self):
         bot = BasicBot()
         for seed in range(20):
-            s = make_board_sample(25, 25, rng=random.Random(seed),
-                                  max_height=4, mountain_prob=0.3, rivers=2,
-                                  vision=2, teleports=0)
+            s = make_board_sample(
+                25,
+                25,
+                rng=random.Random(seed),
+                max_height=4,
+                mountain_prob=0.3,
+                rivers=2,
+                vision=2,
+                teleports=0,
+            )
             start = (s["start"]["row"], s["start"]["column"])
             target = (s["target"]["row"], s["target"]["column"])
             for radius in (1, 2, 3):
-                ep = ev.run_board_episode(bot, s["board"], start, target, radius,
-                                          rng=random.Random(seed))
+                ep = ev.run_board_episode(
+                    bot, s["board"], start, target, radius, rng=random.Random(seed)
+                )
                 self.assertEqual(ep.stop_reason, "reached_target", (seed, radius))
 
     def test_bot_uses_own_height_to_stay_legal(self):
         # standing on M2, the M0 -> ground cell to the right is a drop of 2: must not go there
         view = [["0", "0", "0"], ["0", "P", "0"], ["0", "M1", "0"]]
         from state_const import State
-        st = State(view=view, position=(0, 0), view_position=(1, 1), target=(5, 5), step=0, height=2)
+
+        st = State(
+            view=view,
+            position=(0, 0),
+            view_position=(1, 1),
+            target=(5, 5),
+            step=0,
+            height=2,
+        )
         scores = BasicBot().predict(BasicBot().build_inputs(st))
         self.assertEqual(scores[1], 0.0)  # right = ground, drop of 2
         self.assertGreater(scores[2], 0.0)  # down = M1, drop of 1
 
     def test_view_episode_stops_on_river_and_cliff(self):
         class Always(BasicBot):
-            def __init__(self, d): self.d = d
-            def predict(self, inputs): return [1.0 if i == self.d else 0.0 for i in range(4)]
+            def __init__(self, d):
+                self.d = d
+
+            def predict(self, inputs):
+                return [1.0 if i == self.d else 0.0 for i in range(4)]
+
         view = [["0", "0", "0"], ["0", "P", "R"], ["0", "M2", "0"]]
         sample = {"view": view, "target": {"row": 10, "column": 10}, "result": []}
         self.assertEqual(ev.run_episode(Always(1), sample).stop_reason, "hit_river")
@@ -192,8 +241,15 @@ class Walker(BasicBot):
 
 class SpecialCellTests(unittest.TestCase):
     def run_walker(self, board, moves, start, target, seed=0, radius=1):
-        return ev.run_board_episode(Walker(moves), board, start, target, radius,
-                                    max_steps=len(moves), rng=random.Random(seed))
+        return ev.run_board_episode(
+            Walker(moves),
+            board,
+            start,
+            target,
+            radius,
+            max_steps=len(moves),
+            rng=random.Random(seed),
+        )
 
     def test_vision_widens_view_to_5x5(self):
         seen = []
@@ -204,8 +260,12 @@ class SpecialCellTests(unittest.TestCase):
                 return super().build_inputs(state)
 
         board = [["P", "V", "0", "0", "T"]]
-        ep = ev.run_board_episode(Spy([1, 1, 1, 1]), board, (0, 0), (0, 4), 1, rng=random.Random(0))
-        self.assertEqual(seen[:3], [3, 5, 5])  # 3x3 until the V cell has been stepped on
+        ep = ev.run_board_episode(
+            Spy([1, 1, 1, 1]), board, (0, 0), (0, 4), 1, rng=random.Random(0)
+        )
+        self.assertEqual(
+            seen[:3], [3, 5, 5]
+        )  # 3x3 until the V cell has been stepped on
         self.assertTrue(ep.vision_picked)
         self.assertEqual(ep.stop_reason, "reached_target")
 
@@ -222,7 +282,9 @@ class SpecialCellTests(unittest.TestCase):
             self.assertEqual(ep.teleports, 1)
             r, c = ep.final_position
             self.assertNotEqual(board[r][c], "R")
-            self.assertNotEqual((r, c), (0, 1))  # never "teleports" onto the cell it stepped on
+            self.assertNotEqual(
+                (r, c), (0, 1)
+            )  # never "teleports" onto the cell it stepped on
             landed.add((r, c))
         self.assertTrue({(0, 0), (1, 0), (1, 1)} <= landed)  # genuinely random
 
@@ -251,22 +313,38 @@ class SpecialCellTests(unittest.TestCase):
         # route to the target exists and passes a W on the straight line: bot must go around
         board = [["P", "W", "0", "T"], ["0", "0", "0", "0"]]
         for seed in range(20):
-            ep = ev.run_board_episode(BasicBot(), board, (0, 0), (0, 3), 1, rng=random.Random(seed))
+            ep = ev.run_board_episode(
+                BasicBot(), board, (0, 0), (0, 3), 1, rng=random.Random(seed)
+            )
             self.assertEqual((ep.stop_reason, ep.teleports), ("reached_target", 0))
         # sealed in by rivers with only a teleporter: the bot has to gamble
         sealed = [["P", "W", "R", "0"], ["R", "R", "R", "T"]]
-        ep = ev.run_board_episode(BasicBot(), sealed, (0, 0), (1, 3), 1, rng=random.Random(1))
+        ep = ev.run_board_episode(
+            BasicBot(), sealed, (0, 0), (1, 3), 1, rng=random.Random(1)
+        )
         self.assertGreaterEqual(ep.teleports, 1)
 
     def test_gamble_bot_steps_on_teleporters(self):
-        board = [["P", "0", "W", "0", "0", "0", "T"], ["0", "0", "0", "0", "0", "0", "0"]]
-        ep = ev.run_board_episode(GambleBot(), board, (0, 0), (0, 6), 1, rng=random.Random(0))
+        board = [
+            ["P", "0", "W", "0", "0", "0", "T"],
+            ["0", "0", "0", "0", "0", "0", "0"],
+        ]
+        ep = ev.run_board_episode(
+            GambleBot(), board, (0, 0), (0, 6), 1, rng=random.Random(0)
+        )
         self.assertGreaterEqual(ep.teleports, 1)
 
     def test_gamble_distance_limits_when_it_gambles(self):
-        board = [["P", "0", "W", "0", "0", "0", "T"], ["0", "0", "0", "0", "0", "0", "0"]]
-        far = ev.run_board_episode(GambleBot(50), board, (0, 0), (0, 6), 1, rng=random.Random(0))
-        near = ev.run_board_episode(GambleBot(3), board, (0, 0), (0, 6), 1, rng=random.Random(0))
+        board = [
+            ["P", "0", "W", "0", "0", "0", "T"],
+            ["0", "0", "0", "0", "0", "0", "0"],
+        ]
+        far = ev.run_board_episode(
+            GambleBot(50), board, (0, 0), (0, 6), 1, rng=random.Random(0)
+        )
+        near = ev.run_board_episode(
+            GambleBot(3), board, (0, 0), (0, 6), 1, rng=random.Random(0)
+        )
         self.assertEqual(far.teleports, 0)  # treasure is only 6 away, less than 50
         self.assertGreaterEqual(near.teleports, 1)
         with self.assertRaises(ValueError):
@@ -275,13 +353,17 @@ class SpecialCellTests(unittest.TestCase):
     def test_safe_bot_never_teleports_even_when_sealed_in(self):
         sealed = [["P", "W", "R", "0"], ["R", "R", "R", "T"]]
         for seed in range(20):
-            ep = ev.run_board_episode(SafeBot(), sealed, (0, 0), (1, 3), 1, rng=random.Random(seed))
+            ep = ev.run_board_episode(
+                SafeBot(), sealed, (0, 0), (1, 3), 1, rng=random.Random(seed)
+            )
             self.assertEqual(ep.teleports, 0)
         for seed in range(20):
             s = make_board_sample(25, 25, rng=random.Random(seed), teleports=5)
             start = (s["start"]["row"], s["start"]["column"])
             target = (s["target"]["row"], s["target"]["column"])
-            ep = ev.run_board_episode(SafeBot(), s["board"], start, target, 1, rng=random.Random(seed))
+            ep = ev.run_board_episode(
+                SafeBot(), s["board"], start, target, 1, rng=random.Random(seed)
+            )
             self.assertEqual((ep.stop_reason, ep.teleports), ("reached_target", 0))
 
     def test_make_bot_picks_the_strategy(self):
