@@ -53,7 +53,8 @@ class BasicBot(Bot):
     to the target and nothing left to explore (USE_TELEPORTS).
     """
 
-    ARGS = [1, 0.7, 0.01, 0.03, 0.38]
+    # ARGS = [1, 0.7, 0.01, 0.03, 0.38]
+    ARGS = [1, 0.98, 0.01, 0.01, 0.01]
     # weights: [blocked_flag, known_map_plan, bfs_free_view, direction_priority, revisit_penalty]
 
     # False: always head for the most promising spot, even through unexplored cells
@@ -316,35 +317,56 @@ class BasicBot(Bot):
     def accuracy(
         self, result, path, all_scores, is_end_the_same_cell, stop_reason="exit_view"
     ):
-        if stop_reason not in ("exit_view", "reached_target"):
-            return -len(result) * 20
+        # right_move = the moves left after cutting out every loop (in order)
+        here = (0, 0)
+        trail = [
+            here
+        ]  # cells of the loop-free route; trail[k] = cell after k remaining moves
+        cell_index = {here: 0}
         right_move = []
-        right_move_index = []
-        for i in range(len(path)):
-            if right_move and right_move[0] == (path[i] + 2) % 4:
-                right_move.pop(0)
-                right_move_index.pop(0)
+        right_move_index = []  # step number of each remaining move (to find its scores)
+        for i, move in enumerate(path):
+            here = (here[0] + DIRS[move][0], here[1] + DIRS[move][1])
+            if (
+                here in cell_index
+            ):  # back on a cell we already stood on: cut the loop out
+                keep = cell_index[here]
+                for cell in trail[keep + 1 :]:
+                    del cell_index[cell]
+                del trail[keep + 1 :]
+                del right_move[keep:]
+                del right_move_index[keep:]
             else:
-                right_move = [path[i]] + right_move
-                right_move_index = [i] + right_move_index
+                cell_index[here] = len(trail)
+                trail.append(here)
+                right_move.append(move)
+                right_move_index.append(i)
         redundant_move = len(path) - len(right_move)
 
-        total_score = len(result) - 0.3 * redundant_move
-        for i in range(len(right_move_index)):
+        total_score = len(result) -  redundant_move * 10 / len(result)
+
+        for k in range(max(len(right_move), len(result))):
+            if k >= len(right_move) or k >= len(result):
+                total_score -= 10 / len(result)
+                continue
+            scores = all_scores[right_move_index[k]]
+            chosen = right_move[k]
             total_diff = 0
             for j in range(4):
-                if j == right_move[i]:
-                    total_diff += abs(1 - all_scores[right_move_index[i]][j])
+                score = min(1, max(0, scores[j]))
+                if j == chosen:
+                    total_diff += abs(1 - score)
                 else:
-                    total_diff += all_scores[right_move_index[i]][j]
-            total_score -= total_diff / 4
-        if right_move != result:
-            total_score -= len(result) / 4
-        if not is_end_the_same_cell:
-            total_score -= len(result)
-        return total_score
+                    total_diff += abs(0 - score)
+            total_score -= total_diff / 8
 
-    def training(self, evaluate_fn, steps=200, rounds=3):
+        total_score = max(0, total_score)
+        penalty = 0
+        if stop_reason not in ("exit_view", "reached_target"):
+            penalty += total_score / 2
+        return (total_score - penalty) * 100 / len(result)
+
+    def training(self, evaluate_fn, steps=100, rounds=3):
         best_args = list(self.ARGS)
         best_score = evaluate_fn(self)
         values = [i / steps for i in range(1, steps + 1)]
